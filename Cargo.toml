@@ -1,0 +1,54 @@
+[workspace]
+resolver = "3"
+members = [
+    "crates/milife-core",
+    "crates/milife-crypto",
+    "crates/milife-llm",
+    "crates/milife-vuln",
+    "crates/milife-server",
+    "crates/milife-client-core",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+license = "MIT"
+
+[workspace.dependencies]
+anyhow = "1.0"
+argon2 = "0.5"
+axum = { version = "0.8", features = ["macros"] }
+base64 = "0.22"
+blake3 = "1.8"
+chacha20poly1305 = "0.10"
+chrono = { version = "0.4", features = ["serde"] }
+fips203 = "0.4"
+rand_core = { version = "0.6", features = ["getrandom"] }
+reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls"] }
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
+sqlx = { version = "0.8", features = ["runtime-tokio", "sqlite", "chrono", "uuid"] }
+thiserror = "2.0"
+tokio = { version = "1.44", features = ["full"] }
+tower = "0.5"
+tower-http = { version = "0.6", features = ["trace", "cors", "fs", "limit", "set-header"] }
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter", "json"] }
+uuid = { version = "1.16", features = ["v4", "v7", "serde"] }
+x25519-dalek = { version = "2.0", features = ["static_secrets"] }
+zeroize = { version = "1.8", features = ["derive"] }
+
+milife-core = { path = "crates/milife-core" }
+milife-crypto = { path = "crates/milife-crypto" }
+milife-llm = { path = "crates/milife-llm" }
+milife-vuln = { path = "crates/milife-vuln" }
+
+[workspace.lints.rust]
+unsafe_code = "forbid"
+
+[workspace.lints.clippy]
+all = { level = "warn", priority = -1 }
+pedantic = { level = "warn", priority = -1 }
+module_name_repetitions = "allow"
+missing_errors_doc = "allow"
+missing_panics_doc = "allow"
