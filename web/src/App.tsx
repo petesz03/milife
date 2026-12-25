@@ -2,9 +2,12 @@ import { useEffect, useState } from "react";
 import { hubApi } from "./api/client";
 import { offlineSyncStore } from "./sync/offlineStore";
 import type {
+  DeviceSummary,
   FeatureFlagItem,
   ModuleId,
   PermissionLevel,
+  ProviderConfig,
+  ProviderKind,
   SecurityStatus,
   SessionPolicy,
   ToolDefinition,
@@ -33,24 +36,42 @@ export function App() {
   const [retentionNote, setRetentionNote] = useState("");
   const [policy, setPolicy] = useState<SessionPolicy | null>(null);
   const [tools, setTools] = useState<ToolDefinition[]>([]);
+  const [providers, setProviders] = useState<ProviderConfig[]>([]);
+  const [devices, setDevices] = useState<DeviceSummary[]>([]);
   const [security, setSecurity] = useState<SecurityStatus | null>(null);
-  const [cursor, setCursor] = useState<number>(() => offlineSyncStore.getCursor());
+  const [cursor, setCursor] = useState(0);
+  const [cachedRecords, setCachedRecords] = useState(0);
   const [error, setError] = useState<string | null>(null);
+
+  // New provider form state
+  const [provName, setProvName] = useState("");
+  const [provKind, setProvKind] = useState<ProviderKind>("openrouter");
+  const [provBaseUrl, setProvBaseUrl] = useState("https://openrouter.ai/api/v1");
+  const [provModel, setProvModel] = useState("anthropic/claude-3.5-sonnet");
+  const [provApiKey, setProvApiKey] = useState("");
+  const [provAllowEgress, setProvAllowEgress] = useState(true);
 
   async function refreshAll() {
     try {
       setError(null);
-      const [feat, pol, visTools, sec] = await Promise.all([
+      const [feat, pol, visTools, provs, devs, sec, snap] = await Promise.all([
         hubApi.getFeatures(),
         hubApi.getLlmPolicy(),
         hubApi.listVisibleTools(),
+        hubApi.listProviders(),
+        hubApi.listDevices(),
         hubApi.getSecurityStatus(),
+        offlineSyncStore.getSnapshot(),
       ]);
       setModules(feat.modules);
       setRetentionNote(feat.artifact_retention_policy);
       setPolicy(pol);
       setTools(visTools);
+      setProviders(provs);
+      setDevices(devs);
       setSecurity(sec);
+      setCursor(snap.cursor);
+      setCachedRecords(snap.cachedRecords);
     } catch (e) {
       setError(e instanceof Error ? e.message : "Unable to connect to MiLife server");
     }
@@ -64,8 +85,7 @@ export function App() {
     try {
       const updated = await hubApi.updateFeature(module, enabled);
       setModules(updated.modules);
-      const visTools = await hubApi.listVisibleTools();
-      setTools(visTools);
+      setTools(await hubApi.listVisibleTools());
     } catch (e) {
       setError(e instanceof Error ? e.message : "Failed to update feature");
     }
@@ -73,19 +93,78 @@ export function App() {
 
   async function updatePolicy(patch: Partial<SessionPolicy>) {
     try {
-      const updated = await hubApi.updateLlmPolicy(patch);
-      setPolicy(updated);
+      setPolicy(await hubApi.updateLlmPolicy(patch));
     } catch (e) {
       setError(e instanceof Error ? e.message : "Failed to update LLM policy");
+    }
+  }
+
+  async function handleAddProvider(e: React.FormEvent) {
+    e.preventDefault();
+    try {
+      setError(null);
+      await hubApi.createProvider({
+        name: provName.trim(),
+        kind: provKind,
+        base_url: provBaseUrl.trim() || undefined,
+        default_model: provModel.trim(),
+        enabled: true,
+        allow_external_egress: provAllowEgress,
+        api_key: provApiKey.trim() || undefined,
+        openrouter_title: provKind === "openrouter" ? "MiLife Hub" : undefined,
+      });
+      setProvName("");
+      setProvApiKey("");
+      await refreshAll();
+    } catch (err) {
+      setError(err instanceof Error ? err.message : "Failed to save LLM provider");
+    }
+  }
+
+  async function handleDeleteProvider(id: string) {
+    try {
+      await hubApi.deleteProvider(id);
+      await refreshAll();
+    } catch (e) {
+      setError(e instanceof Error ? e.message : "Failed to delete provider");
+    }
+  }
+
+  async function handleRunScan() {
+    try {
+      setError(null);
+      await hubApi.runSecurityScan(false);
+      await refreshAll();
+    } catch (e) {
+      setError(e instanceof Error ? e.message : "Vulnerability scan failed");
     }
   }
 
   async function runDeltaSync() {
     try {
       const batch = await hubApi.fetchSyncChanges(cursor);
-      setCursor(offlineSyncStore.applyBatch(batch));
+      const snap = await offlineSyncStore.applyBatch(batch);
+      setCursor(snap.cursor);
+      setCachedRecords(snap.cachedRecords);
     } catch (e) {
       setError(e instanceof Error ? e.message : "Delta sync failed");
+    }
+  }
+
+  function handleKindChange(kind: ProviderKind) {
+    setProvKind(kind);
+    if (kind === "local_ollama") {
+      setProvBaseUrl("http://127.0.0.1:11434/v1");
+      setProvModel("llama3.2:3b");
+      setProvAllowEgress(false);
+    } else if (kind === "openrouter") {
+      setProvBaseUrl("https://openrouter.ai/api/v1");
+      setProvModel("anthropic/claude-3.5-sonnet");
+      setProvAllowEgress(true);
+    } else {
+      setProvBaseUrl("https://api.openai.com/v1");
+      setProvModel("gpt-4o-mini");
+      setProvAllowEgress(true);
     }
   }
 
@@ -97,7 +176,9 @@ export function App() {
           <p className="subtitle">Self-hosted, post-quantum encrypted personal hub over Tailscale</p>
         </div>
         <div className="header-actions">
-          <span className="badge">Sync Cursor: #{cursor}</span>
+          <span className="badge">
+            Sync #{cursor} · {cachedRecords} cached
+          </span>
           <button type="button" onClick={() => void runDeltaSync()}>
             Delta Sync
           </button>
@@ -185,22 +266,128 @@ export function App() {
         </section>
 
         <section className="card full">
-          <h2>Security &amp; Cryptography Status</h2>
+          <h2>LLM Providers (Local, OpenAI-Compatible &amp; OpenRouter)</h2>
+          <p className="muted">
+            API keys are sealed server-side with ML-KEM-1024 + X25519 + XChaCha20-Poly1305 and audited daily for TLS/SSRF posture.
+          </p>
+          <form className="provider-form" onSubmit={(e) => void handleAddProvider(e)}>
+            <input
+              type="text"
+              placeholder="Provider label (e.g. openrouter-main)"
+              value={provName}
+              onChange={(e) => setProvName(e.target.value)}
+              required
+            />
+            <select
+              value={provKind}
+              onChange={(e) => handleKindChange(e.target.value as ProviderKind)}
+            >
+              <option value="local_ollama">Local Ollama / llama.cpp</option>
+              <option value="openai_compatible">OpenAI-Compatible Endpoint</option>
+              <option value="openrouter">OpenRouter</option>
+            </select>
+            <input
+              type="url"
+              placeholder="Base URL"
+              value={provBaseUrl}
+              onChange={(e) => setProvBaseUrl(e.target.value)}
+              required
+            />
+            <input
+              type="text"
+              placeholder="Default model"
+              value={provModel}
+              onChange={(e) => setProvModel(e.target.value)}
+              required
+            />
+            <input
+              type="password"
+              placeholder="API Key (optional for localhost; sealed at rest)"
+              value={provApiKey}
+              onChange={(e) => setProvApiKey(e.target.value)}
+            />
+            <label className="toggle">
+              <input
+                type="checkbox"
+                checked={provAllowEgress}
+                onChange={(e) => setProvAllowEgress(e.target.checked)}
+              />
+              <span>Allow external egress</span>
+            </label>
+            <button type="submit">Add Provider</button>
+          </form>
+
+          <ul className="list">
+            {providers.map((p) => (
+              <li key={p.id} className="row">
+                <div>
+                  <strong>{p.name}</strong> <span className="tag">{p.kind}</span>{" "}
+                  <span className="tag">{p.locality}</span>
+                  <div className="meta">
+                    <code>{p.base_url}</code> · model: <code>{p.default_model}</code> · key:{" "}
+                    {p.has_api_key ? p.api_key_masked : "none"}
+                  </div>
+                </div>
+                <button
+                  type="button"
+                  className="btn-danger"
+                  onClick={() => void handleDeleteProvider(p.id)}
+                >
+                  Remove
+                </button>
+              </li>
+            ))}
+          </ul>
+        </section>
+
+        <section className="card full">
+          <div className="card-header-row">
+            <h2>Security, Devices &amp; Daily Vulnerability Monitor</h2>
+            <button type="button" onClick={() => void handleRunScan()}>
+              Run Security Scan
+            </button>
+          </div>
           {security ? (
-            <dl className="kv">
-              <dt>At-Rest Encryption</dt>
-              <dd>{security.pq_key_encapsulation}</dd>
-              <dt>Transport</dt>
-              <dd>{security.transport_recommendation}</dd>
-              <dt>Soft-Delete &amp; Versioning</dt>
-              <dd>{security.soft_delete_and_versioning ? "Enabled across mutable modules" : "Off"}</dd>
-              <dt>Daily Vulnerability Monitor</dt>
-              <dd>{security.daily_vuln_monitor_enabled ? "Enabled (OSV / RustSec / GHSA)" : "Disabled"}</dd>
-              <dt>Vault Public Key Fingerprint (BLAKE3)</dt>
-              <dd>
-                <code>{security.public_key_fingerprint_blake3.slice(0, 32)}…</code>
-              </dd>
-            </dl>
+            <div className="stack">
+              <dl className="kv">
+                <dt>At-Rest Encryption</dt>
+                <dd>{security.pq_key_encapsulation}</dd>
+                <dt>Vault Persistence</dt>
+                <dd>{security.vault_mode}</dd>
+                <dt>Device Auth</dt>
+                <dd>
+                  {security.strict_device_auth ? "Strict Bearer + Tailscale" : "Dev Mode"} (
+                  {security.active_devices} active / {devices.length} total devices)
+                </dd>
+                <dt>Last Dependency Scan</dt>
+                <dd>
+                  {security.latest_vuln_scan
+                    ? `${security.latest_vuln_scan.components_checked} components · ${security.latest_vuln_scan.findings.length} advisories (${new Date(security.latest_vuln_scan.scanned_at).toLocaleString()})`
+                    : "Not run yet"}
+                </dd>
+                <dt>Vault Fingerprint (BLAKE3)</dt>
+                <dd>
+                  <code>{security.public_key_fingerprint_blake3.slice(0, 32)}…</code>
+                </dd>
+              </dl>
+
+              {security.provider_security_findings.length > 0 && (
+                <div>
+                  <h3>LLM Endpoint Security Audits</h3>
+                  <ul className="list">
+                    {security.provider_security_findings.map((f, idx) => (
+                      <li key={`${f.check_id}-${idx}`} className="row">
+                        <div>
+                          <span className={`tag sev-${f.severity}`}>{f.severity.toUpperCase()}</span>{" "}
+                          <strong>{f.check_id}</strong> ({f.provider_name}): {f.message}
+                          <div className="meta">{f.remediation}</div>
+                        </div>
+                      </li>
+                    ))}
+                  </ul>
+                </div>
+              )}
+            </div>
           ) : (
             <p className="muted">Waiting for server security telemetry…</p>
           )}

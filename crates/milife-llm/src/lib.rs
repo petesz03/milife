@@ -8,6 +8,8 @@
 //! 3. Indirect prompt-injection defense via session taint tracking.
 //! 4. Cryptographic argument binding (BLAKE3) on confirmation tokens to prevent bait-and-switch.
 
+pub mod providers;
+
 use chrono::{DateTime, Utc};
 use milife_core::{FeatureFlags, ModuleId};
 use milife_crypto::blake3_hex;

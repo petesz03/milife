@@ -1,5 +1,6 @@
 # Rust
 /target/
+/site/
 **/*.rs.bk
 
 # Node / Web

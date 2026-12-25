@@ -11,7 +11,10 @@
 //! - **Memory Hygiene:** Secret keys are wrapped in `ZeroizeOnDrop` types.
 
 use argon2::{Algorithm, Argon2, Params, Version};
-use base64::{Engine as _, engine::general_purpose::STANDARD as B64};
+use base64::{
+    Engine as _,
+    engine::general_purpose::{STANDARD as B64, URL_SAFE_NO_PAD as B64URL},
+};
 use chacha20poly1305::{
     KeyInit, XChaCha20Poly1305, XNonce,
     aead::{Aead, Payload},
@@ -20,6 +23,7 @@ use fips203::ml_kem_1024;
 use fips203::traits::{Decaps, Encaps, KeyGen, SerDes};
 use rand_core::{OsRng, RngCore};
 use serde::{Deserialize, Serialize};
+use std::path::Path;
 use thiserror::Error;
 use x25519_dalek::{PublicKey as X25519PublicKey, StaticSecret as X25519StaticSecret};
 use zeroize::{Zeroize, ZeroizeOnDrop};
@@ -27,6 +31,7 @@ use zeroize::{Zeroize, ZeroizeOnDrop};
 const ENVELOPE_VERSION: u8 = 1;
 const HYBRID_KDF_CONTEXT: &str = "milife.v1.hybrid-kem.mlkem1024-x25519.dek-wrap";
 const DEK_WRAP_AAD: &[u8] = b"milife.v1.dek-wrap";
+const VAULT_KEYFILE_AAD: &[u8] = b"milife.v1.vault-keyfile.argon2id-xchacha20poly1305";
 
 /// Errors returned by cryptographic operations.
 #[derive(Debug, Error)]
@@ -43,6 +48,8 @@ pub enum CryptoError {
     UnsupportedVersion(u8),
     #[error("malformed cryptographic material: {0}")]
     MalformedMaterial(String),
+    #[error("vault keyfile I/O error: {0}")]
+    Io(String),
 }
 
 /// Identifies the cipher suite stored inside an encrypted envelope.
@@ -309,6 +316,149 @@ pub fn blake3_hex(data: &[u8]) -> String {
     blake3::hash(data).to_hex().to_string()
 }
 
+/// Generates a high-entropy 256-bit bearer device token encoded as URL-safe base64.
+#[must_use]
+pub fn generate_device_token() -> String {
+    let mut bytes = [0u8; 32];
+    OsRng.fill_bytes(&mut bytes);
+    let token = B64URL.encode(bytes);
+    bytes.zeroize();
+    token
+}
+
+/// On-disk Argon2id-encrypted representation of the server's Hybrid PQ vault keypair.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SealedVaultKeyfile {
+    pub version: u8,
+    pub kdf: String,
+    pub salt_b64: String,
+    pub nonce_b64: String,
+    pub ciphertext_b64: String,
+    pub public_key: HybridPublicKey,
+}
+
+#[derive(Serialize, Deserialize, Zeroize, ZeroizeOnDrop)]
+struct RawKeypairMaterial {
+    mlkem_ek: Vec<u8>,
+    mlkem_dk: Vec<u8>,
+    x25519_secret: [u8; 32],
+}
+
+impl HybridKeypair {
+    /// Seals this keypair under `passphrase` using `Argon2id` + `XChaCha20-Poly1305`.
+    pub fn export_sealed(&self, passphrase: &[u8]) -> Result<SealedVaultKeyfile, CryptoError> {
+        let mut salt = [0u8; 16];
+        OsRng.fill_bytes(&mut salt);
+        let wrapping_key = derive_key_argon2id(passphrase, &salt)?;
+
+        let material = RawKeypairMaterial {
+            mlkem_ek: self.mlkem_ek.clone().into_bytes().to_vec(),
+            mlkem_dk: self.mlkem_dk.clone().into_bytes().to_vec(),
+            x25519_secret: self.x25519_secret.to_bytes(),
+        };
+        let mut serialized = serde_json::to_vec(&material)
+            .map_err(|e| CryptoError::MalformedMaterial(e.to_string()))?;
+        let (ciphertext, nonce) = seal_symmetric(&wrapping_key, &serialized, VAULT_KEYFILE_AAD)?;
+        serialized.zeroize();
+
+        Ok(SealedVaultKeyfile {
+            version: ENVELOPE_VERSION,
+            kdf: "argon2id-64m-3t-4p".into(),
+            salt_b64: B64.encode(salt),
+            nonce_b64: B64.encode(nonce),
+            ciphertext_b64: B64.encode(ciphertext),
+            public_key: self.public_key(),
+        })
+    }
+
+    /// Unseals a [`SealedVaultKeyfile`] using `passphrase`.
+    pub fn import_sealed(
+        keyfile: &SealedVaultKeyfile,
+        passphrase: &[u8],
+    ) -> Result<Self, CryptoError> {
+        if keyfile.version != ENVELOPE_VERSION {
+            return Err(CryptoError::UnsupportedVersion(keyfile.version));
+        }
+
+        let salt_bytes = B64
+            .decode(&keyfile.salt_b64)
+            .map_err(|e| CryptoError::MalformedMaterial(e.to_string()))?;
+        let salt: [u8; 16] = salt_bytes
+            .try_into()
+            .map_err(|_| CryptoError::MalformedMaterial("invalid Argon2id salt length".into()))?;
+        let wrapping_key = derive_key_argon2id(passphrase, &salt)?;
+
+        let nonce = decode_nonce(&keyfile.nonce_b64)?;
+        let ciphertext = B64
+            .decode(&keyfile.ciphertext_b64)
+            .map_err(|e| CryptoError::MalformedMaterial(e.to_string()))?;
+        let mut plaintext = open_symmetric(&wrapping_key, &nonce, &ciphertext, VAULT_KEYFILE_AAD)?;
+        let material: RawKeypairMaterial = serde_json::from_slice(&plaintext)
+            .map_err(|e| CryptoError::MalformedMaterial(e.to_string()))?;
+        plaintext.zeroize();
+
+        let ek_arr: [u8; ml_kem_1024::EK_LEN] =
+            material.mlkem_ek.as_slice().try_into().map_err(|_| {
+                CryptoError::MalformedMaterial("invalid ML-KEM-1024 EK length".into())
+            })?;
+        let dk_arr: [u8; ml_kem_1024::DK_LEN] =
+            material.mlkem_dk.as_slice().try_into().map_err(|_| {
+                CryptoError::MalformedMaterial("invalid ML-KEM-1024 DK length".into())
+            })?;
+
+        let encaps_key = ml_kem_1024::EncapsKey::try_from_bytes(ek_arr)
+            .map_err(|e| CryptoError::MalformedMaterial(format!("{e:?}")))?;
+        let decaps_key = ml_kem_1024::DecapsKey::try_from_bytes(dk_arr)
+            .map_err(|e| CryptoError::MalformedMaterial(format!("{e:?}")))?;
+        let x25519_secret = X25519StaticSecret::from(material.x25519_secret);
+        let x25519_public = X25519PublicKey::from(&x25519_secret);
+
+        Ok(Self {
+            mlkem_ek: encaps_key,
+            mlkem_dk: decaps_key,
+            x25519_secret,
+            x25519_public,
+        })
+    }
+
+    /// Loads an existing sealed keyfile from `path`, or atomically generates and persists
+    /// a new sealed keyfile with restricted permissions (`0600` on Unix).
+    pub fn load_or_create_file(path: &Path, passphrase: &[u8]) -> Result<Self, CryptoError> {
+        if path.exists() {
+            let content =
+                std::fs::read_to_string(path).map_err(|e| CryptoError::Io(e.to_string()))?;
+            let keyfile: SealedVaultKeyfile = serde_json::from_str(&content)
+                .map_err(|e| CryptoError::MalformedMaterial(e.to_string()))?;
+            return Self::import_sealed(&keyfile, passphrase);
+        }
+
+        if let Some(parent) = path.parent()
+            && !parent.as_os_str().is_empty()
+        {
+            std::fs::create_dir_all(parent).map_err(|e| CryptoError::Io(e.to_string()))?;
+        }
+
+        let kp = Self::generate()?;
+        let sealed = kp.export_sealed(passphrase)?;
+        let json = serde_json::to_string_pretty(&sealed)
+            .map_err(|e| CryptoError::MalformedMaterial(e.to_string()))?;
+
+        let tmp_path = path.with_extension("tmp");
+        std::fs::write(&tmp_path, json).map_err(|e| CryptoError::Io(e.to_string()))?;
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let perms = std::fs::Permissions::from_mode(0o600);
+            std::fs::set_permissions(&tmp_path, perms)
+                .map_err(|e| CryptoError::Io(e.to_string()))?;
+        }
+
+        std::fs::rename(&tmp_path, path).map_err(|e| CryptoError::Io(e.to_string()))?;
+        Ok(kp)
+    }
+}
+
 fn combine_hybrid_shared_secrets(
     mlkem_ss: &[u8; 32],
     x25519_ss: &[u8; 32],
@@ -423,5 +573,35 @@ mod tests {
         let (ct, nonce) = seal_symmetric(&key, b"offline cached note", b"cache:v1").expect("seal");
         let pt = open_symmetric(&key, &nonce, &ct, b"cache:v1").expect("open");
         assert_eq!(pt, b"offline cached note");
+    }
+
+    #[test]
+    fn sealed_vault_keyfile_round_trip_and_wrong_passphrase() {
+        let kp1 = HybridKeypair::generate().expect("kp1");
+        let sealed_data = kp1.seal(b"persisted secret", b"notes:1:v1").expect("seal");
+
+        let keyfile = kp1
+            .export_sealed(b"strong-passphrase-123")
+            .expect("export sealed");
+        let kp2 = HybridKeypair::import_sealed(&keyfile, b"strong-passphrase-123")
+            .expect("import sealed");
+
+        let opened = kp2
+            .open(&sealed_data, b"notes:1:v1")
+            .expect("unsealed keypair decrypts prior envelopes");
+        assert_eq!(opened, b"persisted secret");
+
+        let err = HybridKeypair::import_sealed(&keyfile, b"wrong-passphrase")
+            .err()
+            .expect("wrong passphrase must fail");
+        assert!(matches!(err, CryptoError::DecryptionFailed));
+    }
+
+    #[test]
+    fn device_tokens_are_unique_and_high_entropy() {
+        let t1 = generate_device_token();
+        let t2 = generate_device_token();
+        assert_ne!(t1, t2);
+        assert!(t1.len() >= 43);
     }
 }
