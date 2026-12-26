@@ -3,6 +3,7 @@
 pub mod auth;
 pub mod chat;
 pub mod clipper;
+pub mod gmail;
 pub mod mcp;
 pub mod modules;
 pub mod records;
@@ -47,6 +48,7 @@ const INIT_SQL: &str = include_str!("../migrations/0001_init.sql");
 const PHASE1_SQL: &str = include_str!("../migrations/0002_phase1_auth_providers.sql");
 const PHASE3_SQL: &str = include_str!("../migrations/0003_phase3_chat_rag_voice.sql");
 const PHASE4_SQL: &str = include_str!("../migrations/0004_phase4_files_media.sql");
+const PHASE5_SQL: &str = include_str!("../migrations/0005_phase5_gmail.sql");
 
 /// Authentication policy for `milife-server`.
 #[derive(Debug, Clone, Default)]
@@ -127,7 +129,7 @@ impl AppState {
             .execute(&db)
             .await?;
 
-        for migration in [INIT_SQL, PHASE1_SQL, PHASE3_SQL, PHASE4_SQL] {
+        for migration in [INIT_SQL, PHASE1_SQL, PHASE3_SQL, PHASE4_SQL, PHASE5_SQL] {
             for stmt in migration.split(';') {
                 let trimmed = stmt.trim();
                 if !trimmed.is_empty() {
@@ -230,6 +232,7 @@ pub fn build_router(state: AppState) -> Router {
         .route("/api/v1/trash", get(records::list_trash_handler))
         .merge(modules::router())
         .merge(clipper::router())
+        .merge(gmail::router())
         .merge(search::router())
         .merge(chat::router())
         .merge(mcp::router())
