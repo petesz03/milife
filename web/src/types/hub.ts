@@ -137,3 +137,115 @@ export interface SyncBatch {
   has_more: boolean;
   changes: SyncChange[];
 }
+
+export interface StoredRecord<T> {
+  id: string;
+  module: ModuleId;
+  entity_type: string;
+  version: number;
+  updated_at: string;
+  deleted_at: string | null;
+  data: T;
+}
+
+export interface NoteData {
+  title: string;
+  body_markdown: string;
+  folder: string | null;
+  tags: string[];
+  pinned: boolean;
+  backlinks: string[];
+}
+
+export type DiaryEventKind = "journal" | "life_event" | "milestone" | "log";
+
+export interface DiaryData {
+  title: string;
+  body_markdown: string;
+  event_time: string;
+  event_kind: DiaryEventKind;
+  mood: string | null;
+  tags: string[];
+}
+
+export interface DiaryRecord extends StoredRecord<DiaryData> {
+  is_historical: boolean;
+}
+
+export interface CalendarEventData {
+  title: string;
+  description: string;
+  start_at: string;
+  end_at: string;
+  all_day: boolean;
+  location: string | null;
+  rrule: string | null;
+  attendees: string[];
+  reminder_minutes: number | null;
+}
+
+export type TaskStatus = "todo" | "in_progress" | "done";
+export type TaskPriority = "low" | "medium" | "high" | "urgent";
+
+export interface TaskData {
+  title: string;
+  notes: string;
+  status: TaskStatus;
+  priority: TaskPriority;
+  due_at: string | null;
+  recurrence: string | null;
+  tags: string[];
+}
+
+export type HabitMode = "build" | "remove";
+export type HabitLogKind = "completed" | "craving_resisted" | "slip";
+
+export interface HabitData {
+  name: string;
+  mode: HabitMode;
+  target_per_week: number;
+  started_at: string;
+  motivation: string;
+  logs: {
+    logged_at: string;
+    kind: HabitLogKind;
+    trigger: string | null;
+    reflection: string | null;
+  }[];
+}
+
+export interface HabitRecord extends StoredRecord<HabitData> {
+  progress: {
+    current_streak_days: number;
+    total_completions: number;
+    cravings_resisted: number;
+    slips_logged: number;
+  };
+}
+
+export interface WebClipData {
+  source_url: string;
+  title: string;
+  sanitized_markdown: string;
+  tags: string[];
+  clipped_at: string;
+  untrusted_external: boolean;
+}
+
+export interface VersionEntry {
+  version_id: string;
+  record_id: string;
+  module: ModuleId;
+  version_number: number;
+  created_at: string;
+  payload_preview: Record<string, unknown>;
+}
+
+export interface TrashItem {
+  id: string;
+  module: ModuleId;
+  entity_type: string;
+  version: number;
+  deleted_at: string;
+  latest_preview: Record<string, unknown> | null;
+}

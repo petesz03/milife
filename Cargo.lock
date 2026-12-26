@@ -1179,14 +1179,17 @@ dependencies = [
  "milife-crypto",
  "milife-llm",
  "milife-vuln",
+ "reqwest",
  "serde",
  "serde_json",
  "sqlx",
+ "thiserror",
  "tokio",
  "tower",
  "tower-http",
  "tracing",
  "tracing-subscriber",
+ "url",
  "uuid",
 ]
 
