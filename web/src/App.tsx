@@ -4,6 +4,7 @@ import { CalendarPanel } from "./components/CalendarPanel";
 import { ChatPanel } from "./components/ChatPanel";
 import { ClipperPanel } from "./components/ClipperPanel";
 import { DiaryPanel } from "./components/DiaryPanel";
+import { FilesMediaPanel } from "./components/FilesMediaPanel";
 import { NotesPanel } from "./components/NotesPanel";
 import { TasksHabitsPanel } from "./components/TasksHabitsPanel";
 import { TrashPanel } from "./components/TrashPanel";
@@ -29,6 +30,7 @@ type TabId =
   | "tasks_habits"
   | "web_clipper"
   | "voice_memos"
+  | "files_media"
   | "trash"
   | "settings";
 
@@ -40,6 +42,7 @@ const TABS: { id: TabId; label: string; module?: ModuleId }[] = [
   { id: "tasks_habits", label: "Tasks & Habits", module: "tasks_habits" },
   { id: "web_clipper", label: "Web Clipper", module: "web_clipper" },
   { id: "voice_memos", label: "Voice Memos", module: "voice_memos" },
+  { id: "files_media", label: "Files & Photos", module: "files" },
   { id: "trash", label: "Trash" },
   { id: "settings", label: "Settings & Security" },
 ];
@@ -253,6 +256,7 @@ export function App() {
         {activeTab === "tasks_habits" && <TasksHabitsPanel onError={setError} />}
         {activeTab === "web_clipper" && <ClipperPanel onError={setError} />}
         {activeTab === "voice_memos" && <VoicePanel onError={setError} />}
+        {activeTab === "files_media" && <FilesMediaPanel onError={setError} />}
         {activeTab === "trash" && <TrashPanel onError={setError} />}
 
         {activeTab === "settings" && (

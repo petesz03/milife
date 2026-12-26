@@ -337,3 +337,37 @@ export interface AuditEventView {
   outcome: "allowed" | "confirmed" | "denied" | "failed";
   detail: string;
 }
+
+export interface FileItemData {
+  filename: string;
+  folder: string;
+  mime_type: string;
+  size_bytes: number;
+  blake3_hash: string;
+  tags: string[];
+  uploaded_at: string;
+}
+
+export interface MediaItemData {
+  filename: string;
+  media_kind: "photo" | "video";
+  mime_type: string;
+  size_bytes: number;
+  blake3_hash: string;
+  width: number | null;
+  height: number | null;
+  duration_secs: number | null;
+  taken_at: string;
+  tags: string[];
+  camera_model: string | null;
+}
+
+export interface StorageStatsResponse {
+  unique_blobs: number;
+  total_blob_bytes: number;
+  preview_cache_entries: number;
+  preview_cache_bytes: number;
+  preview_cache_quota_bytes: number;
+  ssd_budget_bytes: number;
+  usage_warning: string | null;
+}
