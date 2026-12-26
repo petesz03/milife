@@ -1,11 +1,13 @@
 import { useEffect, useState } from "react";
 import { hubApi } from "./api/client";
 import { CalendarPanel } from "./components/CalendarPanel";
+import { ChatPanel } from "./components/ChatPanel";
 import { ClipperPanel } from "./components/ClipperPanel";
 import { DiaryPanel } from "./components/DiaryPanel";
 import { NotesPanel } from "./components/NotesPanel";
 import { TasksHabitsPanel } from "./components/TasksHabitsPanel";
 import { TrashPanel } from "./components/TrashPanel";
+import { VoicePanel } from "./components/VoicePanel";
 import { offlineSyncStore } from "./sync/offlineStore";
 import type {
   DeviceSummary,
@@ -19,14 +21,25 @@ import type {
   ToolDefinition,
 } from "./types/hub";
 
-type TabId = "notes" | "diary" | "calendar" | "tasks_habits" | "web_clipper" | "trash" | "settings";
+type TabId =
+  | "chat"
+  | "notes"
+  | "diary"
+  | "calendar"
+  | "tasks_habits"
+  | "web_clipper"
+  | "voice_memos"
+  | "trash"
+  | "settings";
 
 const TABS: { id: TabId; label: string; module?: ModuleId }[] = [
+  { id: "chat", label: "Chat & Search" },
   { id: "notes", label: "Notes", module: "notes" },
   { id: "diary", label: "Diary & Events", module: "diary" },
   { id: "calendar", label: "Calendar", module: "calendar" },
   { id: "tasks_habits", label: "Tasks & Habits", module: "tasks_habits" },
   { id: "web_clipper", label: "Web Clipper", module: "web_clipper" },
+  { id: "voice_memos", label: "Voice Memos", module: "voice_memos" },
   { id: "trash", label: "Trash" },
   { id: "settings", label: "Settings & Security" },
 ];
@@ -50,7 +63,7 @@ const PERMISSION_LEVELS: { value: PermissionLevel; label: string; desc: string }
 ];
 
 export function App() {
-  const [activeTab, setActiveTab] = useState<TabId>("notes");
+  const [activeTab, setActiveTab] = useState<TabId>("chat");
   const [modules, setModules] = useState<FeatureFlagItem[]>([]);
   const [retentionNote, setRetentionNote] = useState("");
   const [policy, setPolicy] = useState<SessionPolicy | null>(null);
@@ -233,11 +246,13 @@ export function App() {
       {error && <div className="banner-error">{error}</div>}
 
       <main>
+        {activeTab === "chat" && <ChatPanel providers={providers} onError={setError} />}
         {activeTab === "notes" && <NotesPanel onError={setError} />}
         {activeTab === "diary" && <DiaryPanel onError={setError} />}
         {activeTab === "calendar" && <CalendarPanel onError={setError} />}
         {activeTab === "tasks_habits" && <TasksHabitsPanel onError={setError} />}
         {activeTab === "web_clipper" && <ClipperPanel onError={setError} />}
+        {activeTab === "voice_memos" && <VoicePanel onError={setError} />}
         {activeTab === "trash" && <TrashPanel onError={setError} />}
 
         {activeTab === "settings" && (

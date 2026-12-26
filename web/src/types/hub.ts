@@ -249,3 +249,91 @@ export interface TrashItem {
   deleted_at: string;
   latest_preview: Record<string, unknown> | null;
 }
+
+export interface SearchHit {
+  record_id: string;
+  module: ModuleId;
+  entity_type: string;
+  version: number;
+  title: string;
+  snippet: string;
+  score: number;
+  untrusted_external: boolean;
+}
+
+export interface SearchResponse {
+  query: string;
+  searched_modules: ModuleId[];
+  excluded_disabled_modules: ModuleId[];
+  any_untrusted_hit: boolean;
+  hits: SearchHit[];
+}
+
+export interface ChatSessionView {
+  session_id: string;
+  title: string;
+  permission_level: PermissionLevel;
+  require_confirmation_for_all_tools: boolean;
+  tainted: boolean;
+  bulk_threshold: number;
+  created_at: string;
+  updated_at: string;
+}
+
+export interface DecryptedChatMessage {
+  message_id: string;
+  session_id: string;
+  role: string;
+  content: string;
+  citations: SearchHit[];
+  created_at: string;
+}
+
+export interface ConfirmationCardView {
+  token_id: string;
+  session_id: string;
+  tool_name: string;
+  module: ModuleId;
+  risk_tier: string;
+  args_blake3: string;
+  args_preview: Record<string, unknown>;
+  reason: string;
+  status: string;
+  created_at: string;
+}
+
+export interface ChatSessionDetail {
+  session: ChatSessionView;
+  messages: DecryptedChatMessage[];
+  pending_confirmations: ConfirmationCardView[];
+}
+
+export interface SendMessageResponse {
+  session: ChatSessionView;
+  assistant_message: DecryptedChatMessage;
+  confirmation_required: ConfirmationCardView | null;
+  tool_result: Record<string, unknown> | null;
+}
+
+export interface VoiceMemoSummary {
+  id: string;
+  version: number;
+  title: string;
+  mime_type: string;
+  duration_secs: number;
+  audio_size_bytes: number;
+  has_audio: boolean;
+  transcript: string;
+  transcription_status: "pending" | "completed" | "manual" | "unavailable";
+  tags: string[];
+  recorded_at: string;
+}
+
+export interface AuditEventView {
+  event_id: string;
+  timestamp: string;
+  module: ModuleId | null;
+  action: string;
+  outcome: "allowed" | "confirmed" | "denied" | "failed";
+  detail: string;
+}
