@@ -1,0 +1,63 @@
+[Unit]
+Description=MiLife Personal Productivity & Post-Quantum Encrypted LLM Hub
+Documentation=https://petesz03.github.io/milife/
+After=network-online.target tailscaled.service
+Wants=network-online.target tailscaled.service
+
+[Service]
+Type=simple
+User=milife
+Group=milife
+StateDirectory=milife
+StateDirectoryMode=0700
+WorkingDirectory=/var/lib/milife
+
+# Load MILIFE_VAULT_PASSPHRASE and optional overrides from a 0600 root-owned env file.
+EnvironmentFile=/etc/milife/milife.env
+Environment=MILIFE_BIND=127.0.0.1:8443
+Environment=MILIFE_DATABASE_URL=sqlite:///var/lib/milife/milife.db?mode=rwc
+Environment=MILIFE_VAULT_KEYFILE=/var/lib/milife/vault.keyfile.json
+Environment=MILIFE_BLOB_ROOT=/var/lib/milife/storage
+Environment=MILIFE_PREVIEW_CACHE_QUOTA_BYTES=16106127360
+Environment=RUST_LOG=info,milife_server=info
+
+ExecStart=/usr/local/bin/milife-server
+Restart=on-failure
+RestartSec=5s
+TimeoutStopSec=30s
+
+# Resource caps tuned for a 24/7 4-core / 8 GB RAM / 200 GB SSD host.
+CPUQuota=350%
+MemoryHigh=5G
+MemoryMax=6G
+TasksMax=128
+LimitNOFILE=8192
+
+# Linux kernel sandboxing & least-privilege hardening.
+NoNewPrivileges=true
+CapabilityBoundingSet=
+AmbientCapabilities=
+ProtectSystem=strict
+ProtectHome=true
+PrivateTmp=true
+PrivateDevices=true
+ProtectKernelTunables=true
+ProtectKernelModules=true
+ProtectKernelLogs=true
+ProtectControlGroups=true
+ProtectClock=true
+ProtectHostname=true
+LockPersonality=true
+MemoryDenyWriteExecute=true
+RestrictRealtime=true
+RestrictSUIDSGID=true
+RestrictNamespaces=true
+RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX
+SystemCallArchitectures=native
+SystemCallFilter=@system-service
+SystemCallFilter=~@privileged @resources @mount @raw-io
+ReadWritePaths=/var/lib/milife
+UMask=0077
+
+[Install]
+WantedBy=multi-user.target
