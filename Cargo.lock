@@ -1146,6 +1146,7 @@ dependencies = [
  "fips203",
  "rand_core 0.6.4",
  "serde",
+ "serde_json",
  "thiserror",
  "x25519-dalek",
  "zeroize",
@@ -1158,9 +1159,11 @@ dependencies = [
  "chrono",
  "milife-core",
  "milife-crypto",
+ "reqwest",
  "serde",
  "serde_json",
  "thiserror",
+ "url",
  "uuid",
 ]
 
@@ -1196,6 +1199,7 @@ dependencies = [
  "serde",
  "serde_json",
  "thiserror",
+ "url",
 ]
 
 [[package]]

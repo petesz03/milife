@@ -1,27 +1,68 @@
 //! `MiLife` HTTP API server (Axum + `SQLite` WAL + Hybrid PQ crypto + LLM policy gateway).
 
+pub mod auth;
+
 use axum::{
     Json, Router,
-    extract::{Query, State},
+    extract::{Path, Query, State},
     http::StatusCode,
+    middleware,
     response::IntoResponse,
-    routing::get,
+    routing::{delete, get, post},
 };
 use chrono::Utc;
-use milife_core::{FeatureFlags, ModuleId, SyncBatch, SyncChange, SyncMeta};
-use milife_crypto::{CipherSuite, HybridKeypair};
+use milife_core::{Actor, FeatureFlags, ModuleId, SyncBatch, SyncChange, SyncMeta};
+use milife_crypto::{CipherSuite, HybridKeypair, blake3_hex, generate_device_token};
 use milife_llm::{
     PermissionLevel, PolicyDecision, PolicyEngine, SessionPolicy, ToolDefinition, ToolRegistry,
+    providers::{
+        DEFAULT_MAX_RESPONSE_BYTES, EndpointLocality, MAX_ALLOWED_RESPONSE_BYTES, ProviderConfig,
+        ProviderKind, mask_api_key, validate_provider_endpoint,
+    },
+};
+use milife_vuln::{
+    EndpointSecurityFinding, OsvClient, ProviderAuditTarget, ScanReport, audit_llm_providers,
+    parse_cargo_lock, parse_package_lock,
 };
 use serde::{Deserialize, Serialize};
 use sqlx::{Row, SqlitePool, sqlite::SqlitePoolOptions};
 use std::collections::BTreeMap;
+use std::path::PathBuf;
 use std::sync::Arc;
 use tokio::sync::RwLock;
 use tower_http::trace::TraceLayer;
 use uuid::Uuid;
 
+use crate::auth::{AuthenticatedDevice, auth_middleware};
+
 const INIT_SQL: &str = include_str!("../migrations/0001_init.sql");
+const PHASE1_SQL: &str = include_str!("../migrations/0002_phase1_auth_providers.sql");
+
+/// Authentication policy for `milife-server`.
+#[derive(Debug, Clone, Default)]
+pub struct AuthConfig {
+    /// When `false` (production default), bearer device tokens are strictly required.
+    pub allow_insecure_dev_auth: bool,
+    /// Optional Tailscale login email checked against the `Tailscale-User-Login` header.
+    pub allowed_tailscale_user: Option<String>,
+}
+
+/// How the server's Hybrid PQ vault keypair is backed.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum VaultPersistenceMode {
+    SealedKeyfile,
+    EphemeralMemory,
+}
+
+/// Initialization options for [`AppState`].
+#[derive(Debug, Clone)]
+pub struct ServerInitOptions {
+    pub database_url: String,
+    pub auth_config: AuthConfig,
+    pub vault_keyfile_path: Option<PathBuf>,
+    pub vault_passphrase: Option<String>,
+}
 
 /// Shared server application state.
 #[derive(Clone)]
@@ -31,15 +72,31 @@ pub struct AppState {
     pub default_llm_policy: Arc<RwLock<SessionPolicy>>,
     pub tool_registry: Arc<ToolRegistry>,
     pub vault_keypair: Arc<HybridKeypair>,
+    pub vault_mode: VaultPersistenceMode,
+    pub auth_config: Arc<AuthConfig>,
 }
 
 impl AppState {
-    /// Connects to SQLite (enabling WAL mode and foreign keys), runs initial migrations,
-    /// and loads persisted feature flags.
+    /// Convenience initializer for local tests (ephemeral keypair, dev auth enabled).
     pub async fn initialize(database_url: &str) -> anyhow::Result<Self> {
+        Self::initialize_with_options(ServerInitOptions {
+            database_url: database_url.to_string(),
+            auth_config: AuthConfig {
+                allow_insecure_dev_auth: true,
+                allowed_tailscale_user: None,
+            },
+            vault_keyfile_path: None,
+            vault_passphrase: None,
+        })
+        .await
+    }
+
+    /// Initializes `SQLite` (WAL mode + migrations), loads/unseals the Hybrid PQ vault keypair,
+    /// and hydrates persisted feature flags.
+    pub async fn initialize_with_options(options: ServerInitOptions) -> anyhow::Result<Self> {
         let db = SqlitePoolOptions::new()
             .max_connections(8)
-            .connect(database_url)
+            .connect(&options.database_url)
             .await?;
 
         sqlx::query("PRAGMA journal_mode = WAL;")
@@ -52,10 +109,12 @@ impl AppState {
             .execute(&db)
             .await?;
 
-        for stmt in INIT_SQL.split(';') {
-            let trimmed = stmt.trim();
-            if !trimmed.is_empty() {
-                sqlx::query(trimmed).execute(&db).await?;
+        for migration in [INIT_SQL, PHASE1_SQL] {
+            for stmt in migration.split(';') {
+                let trimmed = stmt.trim();
+                if !trimmed.is_empty() {
+                    sqlx::query(trimmed).execute(&db).await?;
+                }
             }
         }
 
@@ -72,7 +131,17 @@ impl AppState {
             }
         }
 
-        let vault_keypair = HybridKeypair::generate()?;
+        let (vault_keypair, vault_mode) =
+            match (&options.vault_keyfile_path, &options.vault_passphrase) {
+                (Some(path), Some(passphrase)) if !passphrase.is_empty() => (
+                    HybridKeypair::load_or_create_file(path, passphrase.as_bytes())?,
+                    VaultPersistenceMode::SealedKeyfile,
+                ),
+                _ => (
+                    HybridKeypair::generate()?,
+                    VaultPersistenceMode::EphemeralMemory,
+                ),
+            };
 
         Ok(Self {
             db,
@@ -80,14 +149,21 @@ impl AppState {
             default_llm_policy: Arc::new(RwLock::new(SessionPolicy::safe_default(Uuid::now_v7()))),
             tool_registry: Arc::new(ToolRegistry::with_core_tools()),
             vault_keypair: Arc::new(vault_keypair),
+            vault_mode,
+            auth_config: Arc::new(options.auth_config),
         })
     }
 }
 
-/// Builds the full Axum API router.
+/// Builds the full Axum API router with Tailscale/device authentication middleware.
 pub fn build_router(state: AppState) -> Router {
     Router::new()
         .route("/api/v1/health", get(health_handler))
+        .route(
+            "/api/v1/devices",
+            get(list_devices_handler).post(register_device_handler),
+        )
+        .route("/api/v1/devices/{id}", delete(revoke_device_handler))
         .route(
             "/api/v1/settings/features",
             get(get_features_handler).patch(patch_features_handler),
@@ -97,12 +173,24 @@ pub fn build_router(state: AppState) -> Router {
             get(get_llm_policy_handler).patch(patch_llm_policy_handler),
         )
         .route("/api/v1/llm/tools", get(list_visible_tools_handler))
+        .route("/api/v1/llm/evaluate", post(evaluate_tool_handler))
         .route(
-            "/api/v1/llm/evaluate",
-            axum::routing::post(evaluate_tool_handler),
+            "/api/v1/llm/providers",
+            get(list_providers_handler).post(create_provider_handler),
         )
+        .route(
+            "/api/v1/llm/providers/{id}",
+            delete(delete_provider_handler),
+        )
+        .route("/api/v1/llm/providers/audit", get(audit_providers_handler))
         .route("/api/v1/sync/changes", get(sync_changes_handler))
+        .route("/api/v1/sync/push", post(sync_push_handler))
         .route("/api/v1/security/status", get(security_status_handler))
+        .route("/api/v1/security/scan", post(run_security_scan_handler))
+        .layer(middleware::from_fn_with_state(
+            state.clone(),
+            auth_middleware,
+        ))
         .layer(TraceLayer::new_for_http())
         .with_state(state)
 }
@@ -112,6 +200,8 @@ struct HealthResponse {
     status: &'static str,
     version: &'static str,
     encryption_suite: CipherSuite,
+    vault_mode: VaultPersistenceMode,
+    strict_device_auth: bool,
     enabled_modules: usize,
     total_modules: usize,
 }
@@ -122,9 +212,149 @@ async fn health_handler(State(state): State<AppState>) -> Json<HealthResponse> {
         status: "ok",
         version: env!("CARGO_PKG_VERSION"),
         encryption_suite: CipherSuite::HybridMlKem1024X25519XChaCha20Poly1305,
+        vault_mode: state.vault_mode,
+        strict_device_auth: !state.auth_config.allow_insecure_dev_auth,
         enabled_modules: flags.llm_accessible_modules().len(),
         total_modules: ModuleId::all().len(),
     })
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+struct DeviceSummary {
+    device_id: String,
+    name: String,
+    platform: String,
+    tailscale_user: Option<String>,
+    created_at: String,
+    last_seen_at: String,
+    revoked_at: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+struct RegisterDeviceRequest {
+    name: String,
+    platform: String,
+    tailscale_user: Option<String>,
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+struct RegisterDeviceResponse {
+    device: DeviceSummary,
+    /// Returned ONCE at registration; stored on the server strictly as a BLAKE3 hash.
+    bearer_token: String,
+}
+
+async fn list_devices_handler(
+    State(state): State<AppState>,
+) -> Result<Json<Vec<DeviceSummary>>, (StatusCode, String)> {
+    let rows = sqlx::query(
+        "SELECT device_id, name, platform, tailscale_user, created_at, last_seen_at, revoked_at
+         FROM devices
+         ORDER BY created_at DESC",
+    )
+    .fetch_all(&state.db)
+    .await
+    .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+
+    let mut devices = Vec::with_capacity(rows.len());
+    for row in rows {
+        devices.push(DeviceSummary {
+            device_id: row
+                .try_get("device_id")
+                .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?,
+            name: row
+                .try_get("name")
+                .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?,
+            platform: row
+                .try_get("platform")
+                .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?,
+            tailscale_user: row
+                .try_get("tailscale_user")
+                .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?,
+            created_at: row
+                .try_get("created_at")
+                .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?,
+            last_seen_at: row
+                .try_get("last_seen_at")
+                .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?,
+            revoked_at: row
+                .try_get("revoked_at")
+                .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?,
+        });
+    }
+
+    Ok(Json(devices))
+}
+
+async fn register_device_handler(
+    State(state): State<AppState>,
+    Json(payload): Json<RegisterDeviceRequest>,
+) -> Result<(StatusCode, Json<RegisterDeviceResponse>), (StatusCode, String)> {
+    let name = payload.name.trim();
+    if name.is_empty() {
+        return Err((
+            StatusCode::BAD_REQUEST,
+            "device name cannot be empty".into(),
+        ));
+    }
+
+    let device_id = Uuid::now_v7().to_string();
+    let bearer_token = generate_device_token();
+    let token_hash = blake3_hex(bearer_token.as_bytes());
+    let now = Utc::now().to_rfc3339();
+
+    sqlx::query(
+        "INSERT INTO devices (device_id, name, platform, token_blake3, tailscale_user, created_at, last_seen_at)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+    )
+    .bind(&device_id)
+    .bind(name)
+    .bind(payload.platform.trim())
+    .bind(&token_hash)
+    .bind(&payload.tailscale_user)
+    .bind(&now)
+    .bind(&now)
+    .execute(&state.db)
+    .await
+    .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+
+    Ok((
+        StatusCode::CREATED,
+        Json(RegisterDeviceResponse {
+            device: DeviceSummary {
+                device_id,
+                name: name.to_string(),
+                platform: payload.platform.trim().to_string(),
+                tailscale_user: payload.tailscale_user,
+                created_at: now.clone(),
+                last_seen_at: now,
+                revoked_at: None,
+            },
+            bearer_token,
+        }),
+    ))
+}
+
+async fn revoke_device_handler(
+    State(state): State<AppState>,
+    Path(device_id): Path<String>,
+) -> Result<StatusCode, (StatusCode, String)> {
+    let result = sqlx::query(
+        "UPDATE devices SET revoked_at = ?1 WHERE device_id = ?2 AND revoked_at IS NULL",
+    )
+    .bind(Utc::now().to_rfc3339())
+    .bind(&device_id)
+    .execute(&state.db)
+    .await
+    .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+
+    if result.rows_affected() == 0 {
+        return Err((
+            StatusCode::NOT_FOUND,
+            "device not found or already revoked".into(),
+        ));
+    }
+    Ok(StatusCode::NO_CONTENT)
 }
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -262,6 +492,171 @@ async fn evaluate_tool_handler(
 }
 
 #[derive(Debug, Deserialize)]
+struct CreateProviderRequest {
+    name: String,
+    kind: ProviderKind,
+    base_url: Option<String>,
+    default_model: String,
+    #[serde(default)]
+    enabled: bool,
+    #[serde(default)]
+    allow_external_egress: bool,
+    api_key: Option<String>,
+    #[serde(default = "default_timeout_secs")]
+    timeout_secs: u64,
+    #[serde(default = "default_max_response_bytes")]
+    max_response_bytes: usize,
+    openrouter_referer: Option<String>,
+    openrouter_title: Option<String>,
+}
+
+const fn default_timeout_secs() -> u64 {
+    60
+}
+
+const fn default_max_response_bytes() -> usize {
+    DEFAULT_MAX_RESPONSE_BYTES
+}
+
+async fn list_providers_handler(
+    State(state): State<AppState>,
+) -> Result<Json<Vec<ProviderConfig>>, (StatusCode, String)> {
+    let providers = load_provider_configs(&state.db)
+        .await
+        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+    Ok(Json(providers))
+}
+
+async fn create_provider_handler(
+    State(state): State<AppState>,
+    Json(payload): Json<CreateProviderRequest>,
+) -> Result<(StatusCode, Json<ProviderConfig>), (StatusCode, String)> {
+    let name = payload.name.trim();
+    if name.is_empty() {
+        return Err((
+            StatusCode::BAD_REQUEST,
+            "provider name cannot be empty".into(),
+        ));
+    }
+    let model = payload.default_model.trim();
+    if model.is_empty() {
+        return Err((
+            StatusCode::BAD_REQUEST,
+            "default_model cannot be empty".into(),
+        ));
+    }
+
+    let base_url = payload
+        .base_url
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| payload.kind.default_base_url())
+        .to_string();
+
+    let locality =
+        validate_provider_endpoint(payload.kind, &base_url, payload.allow_external_egress)
+            .map_err(|e| (StatusCode::BAD_REQUEST, e.to_string()))?;
+
+    let provider_id = Uuid::now_v7();
+    let timeout_secs = payload.timeout_secs.clamp(5, 180);
+    let max_response_bytes = payload
+        .max_response_bytes
+        .clamp(1024, MAX_ALLOWED_RESPONSE_BYTES);
+
+    let (encrypted_api_key, api_key_masked) = match payload
+        .api_key
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        Some(raw_key) => {
+            let aad = format!("llm_provider:{provider_id}:api_key");
+            let envelope = state
+                .vault_keypair
+                .seal(raw_key.as_bytes(), aad.as_bytes())
+                .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+            let serialized = serde_json::to_string(&envelope)
+                .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+            (Some(serialized), Some(mask_api_key(raw_key)))
+        }
+        None => (None, None),
+    };
+
+    let now = Utc::now().to_rfc3339();
+    sqlx::query(
+        "INSERT INTO llm_providers (
+            provider_id, name, kind, base_url, default_model, enabled, allow_external_egress,
+            encrypted_api_key, api_key_masked, timeout_secs, max_response_bytes,
+            openrouter_referer, openrouter_title, created_at, updated_at
+         ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15)",
+    )
+    .bind(provider_id.to_string())
+    .bind(name)
+    .bind(payload.kind.as_str())
+    .bind(&base_url)
+    .bind(model)
+    .bind(i64::from(payload.enabled))
+    .bind(i64::from(payload.allow_external_egress))
+    .bind(&encrypted_api_key)
+    .bind(&api_key_masked)
+    .bind(i64::try_from(timeout_secs).unwrap_or(60))
+    .bind(i64::try_from(max_response_bytes).unwrap_or(2_097_152))
+    .bind(&payload.openrouter_referer)
+    .bind(&payload.openrouter_title)
+    .bind(&now)
+    .bind(&now)
+    .execute(&state.db)
+    .await
+    .map_err(|e| (StatusCode::CONFLICT, e.to_string()))?;
+
+    Ok((
+        StatusCode::CREATED,
+        Json(ProviderConfig {
+            id: provider_id,
+            name: name.to_string(),
+            kind: payload.kind,
+            base_url,
+            default_model: model.to_string(),
+            enabled: payload.enabled,
+            allow_external_egress: payload.allow_external_egress,
+            has_api_key: encrypted_api_key.is_some(),
+            api_key_masked,
+            timeout_secs,
+            max_response_bytes,
+            openrouter_referer: payload.openrouter_referer,
+            openrouter_title: payload.openrouter_title,
+            locality,
+        }),
+    ))
+}
+
+async fn delete_provider_handler(
+    State(state): State<AppState>,
+    Path(provider_id): Path<String>,
+) -> Result<StatusCode, (StatusCode, String)> {
+    let res = sqlx::query("DELETE FROM llm_providers WHERE provider_id = ?1")
+        .bind(&provider_id)
+        .execute(&state.db)
+        .await
+        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+
+    if res.rows_affected() == 0 {
+        return Err((StatusCode::NOT_FOUND, "provider not found".into()));
+    }
+    Ok(StatusCode::NO_CONTENT)
+}
+
+async fn audit_providers_handler(
+    State(state): State<AppState>,
+) -> Result<Json<Vec<EndpointSecurityFinding>>, (StatusCode, String)> {
+    let findings = run_provider_security_audit(&state.db)
+        .await
+        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+    Ok(Json(findings))
+}
+
+#[derive(Debug, Deserialize)]
 struct SyncQuery {
     #[serde(default)]
     since: i64,
@@ -352,37 +747,457 @@ async fn sync_changes_handler(
     }))
 }
 
-#[derive(Debug, Serialize)]
+#[derive(Debug, Deserialize)]
+struct SyncPushRequest {
+    record_id: Uuid,
+    module: ModuleId,
+    entity_type: String,
+    /// Expected current server version (0 when creating a brand-new record).
+    expected_version: u64,
+    /// Plaintext JSON/bytes sealed server-side under Hybrid PQ encryption (omitted on soft-delete).
+    payload_json: Option<serde_json::Value>,
+    #[serde(default)]
+    delete: bool,
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+struct SyncPushResponse {
+    record_id: Uuid,
+    version: u64,
+    change_seq: i64,
+    deleted: bool,
+}
+
+async fn sync_push_handler(
+    State(state): State<AppState>,
+    caller: Option<axum::Extension<AuthenticatedDevice>>,
+    Json(payload): Json<SyncPushRequest>,
+) -> Result<Json<SyncPushResponse>, (StatusCode, String)> {
+    // 1. Enforce module feature flags (disabled modules block writes while preserving data).
+    {
+        let flags = state.features.read().await;
+        if !flags.is_enabled(payload.module) {
+            return Err((
+                StatusCode::FORBIDDEN,
+                format!(
+                    "module `{}` is disabled in settings",
+                    payload.module.as_str()
+                ),
+            ));
+        }
+    }
+
+    let existing = sqlx::query(
+        "SELECT current_version, ciphertext_envelope
+         FROM records_state
+         WHERE record_id = ?1",
+    )
+    .bind(payload.record_id.to_string())
+    .fetch_optional(&state.db)
+    .await
+    .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+
+    let (current_version, previous_envelope): (u64, Option<String>) = match existing {
+        Some(row) => {
+            let v: i64 = row
+                .try_get("current_version")
+                .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+            let prev: Option<String> = row
+                .try_get("ciphertext_envelope")
+                .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+            (u64::try_from(v.max(0)).unwrap_or(0), prev)
+        }
+        None => (0, None),
+    };
+
+    // 2. Optimistic concurrency check.
+    if current_version != payload.expected_version {
+        return Err((
+            StatusCode::CONFLICT,
+            format!(
+                "version conflict: expected {}, current server version is {current_version}",
+                payload.expected_version
+            ),
+        ));
+    }
+
+    let next_version = current_version + 1;
+    let now = Utc::now().to_rfc3339();
+    let actor = Actor::User {
+        device_id: caller.map_or_else(|| "unknown".into(), |c| c.0.device_id),
+    };
+    let actor_json = serde_json::to_string(&actor)
+        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+
+    // 3. Snapshot prior encrypted state into immutable record_versions before mutating.
+    if let Some(prev) = previous_envelope {
+        snapshot_prior_version(
+            &state.db,
+            &payload,
+            current_version,
+            &prev,
+            &actor_json,
+            &now,
+        )
+        .await?;
+    }
+
+    // 4. Encrypt new payload with Hybrid PQ envelope (or emit tombstone on soft-delete).
+    let (sealed_envelope, deleted_at) =
+        seal_sync_payload(&state.vault_keypair, &payload, next_version, &now)?;
+
+    let change_seq = commit_sync_record(
+        &state.db,
+        &payload,
+        next_version,
+        sealed_envelope.as_deref(),
+        &now,
+        deleted_at.as_deref(),
+    )
+    .await?;
+
+    Ok(Json(SyncPushResponse {
+        record_id: payload.record_id,
+        version: next_version,
+        change_seq,
+        deleted: payload.delete,
+    }))
+}
+
+async fn commit_sync_record(
+    db: &SqlitePool,
+    payload: &SyncPushRequest,
+    next_version: u64,
+    sealed_envelope: Option<&str>,
+    now: &str,
+    deleted_at: Option<&str>,
+) -> Result<i64, (StatusCode, String)> {
+    sqlx::query(
+        "INSERT INTO records_state (record_id, module_id, entity_type, current_version, ciphertext_envelope, updated_at, deleted_at)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)
+         ON CONFLICT(record_id) DO UPDATE SET
+           current_version = excluded.current_version,
+           ciphertext_envelope = excluded.ciphertext_envelope,
+           updated_at = excluded.updated_at,
+           deleted_at = excluded.deleted_at",
+    )
+    .bind(payload.record_id.to_string())
+    .bind(payload.module.as_str())
+    .bind(payload.entity_type.trim())
+    .bind(i64::try_from(next_version).unwrap_or(1))
+    .bind(sealed_envelope)
+    .bind(now)
+    .bind(deleted_at)
+    .execute(db)
+    .await
+    .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+
+    let insert_res = sqlx::query(
+        "INSERT INTO sync_log (record_id, module_id, entity_type, version, ciphertext_envelope, updated_at, deleted_at)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+    )
+    .bind(payload.record_id.to_string())
+    .bind(payload.module.as_str())
+    .bind(payload.entity_type.trim())
+    .bind(i64::try_from(next_version).unwrap_or(1))
+    .bind(sealed_envelope)
+    .bind(now)
+    .bind(deleted_at)
+    .execute(db)
+    .await
+    .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+
+    Ok(insert_res.last_insert_rowid())
+}
+
+async fn snapshot_prior_version(
+    db: &SqlitePool,
+    payload: &SyncPushRequest,
+    version: u64,
+    prev_envelope: &str,
+    actor_json: &str,
+    now: &str,
+) -> Result<(), (StatusCode, String)> {
+    sqlx::query(
+        "INSERT INTO record_versions (version_id, record_id, module_id, version_number, encrypted_snapshot, actor_json, created_at)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+    )
+    .bind(Uuid::now_v7().to_string())
+    .bind(payload.record_id.to_string())
+    .bind(payload.module.as_str())
+    .bind(i64::try_from(version).unwrap_or(0))
+    .bind(prev_envelope.as_bytes())
+    .bind(actor_json)
+    .bind(now)
+    .execute(db)
+    .await
+    .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+    Ok(())
+}
+
+fn seal_sync_payload(
+    vault_keypair: &HybridKeypair,
+    payload: &SyncPushRequest,
+    next_version: u64,
+    now: &str,
+) -> Result<(Option<String>, Option<String>), (StatusCode, String)> {
+    if payload.delete {
+        return Ok((None, Some(now.to_string())));
+    }
+    let plain = serde_json::to_vec(
+        payload
+            .payload_json
+            .as_ref()
+            .unwrap_or(&serde_json::Value::Null),
+    )
+    .map_err(|e| (StatusCode::BAD_REQUEST, e.to_string()))?;
+    let aad = format!(
+        "{}:{}:v{next_version}",
+        payload.module.as_str(),
+        payload.record_id
+    );
+    let env = vault_keypair
+        .seal(&plain, aad.as_bytes())
+        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+    let env_json = serde_json::to_string(&env)
+        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+    Ok((Some(env_json), None))
+}
+
+#[derive(Debug, Serialize, Deserialize)]
 struct SecurityStatusResponse {
     server_side_encryption: CipherSuite,
     pq_key_encapsulation: &'static str,
+    vault_mode: VaultPersistenceMode,
+    strict_device_auth: bool,
+    active_devices: i64,
     transport_recommendation: &'static str,
     soft_delete_and_versioning: bool,
     daily_vuln_monitor_enabled: bool,
     public_key_fingerprint_blake3: String,
-    latest_vuln_scan: Option<milife_vuln::ScanReport>,
+    latest_vuln_scan: Option<ScanReport>,
+    provider_security_findings: Vec<EndpointSecurityFinding>,
 }
 
-async fn security_status_handler(State(state): State<AppState>) -> Json<SecurityStatusResponse> {
+async fn security_status_handler(
+    State(state): State<AppState>,
+) -> Result<Json<SecurityStatusResponse>, (StatusCode, String)> {
     let flags = state.features.read().await;
     let pk = state.vault_keypair.public_key();
-    let fingerprint = milife_crypto::blake3_hex(
-        format!("{}:{}", pk.mlkem1024_ek_b64, pk.x25519_pk_b64).as_bytes(),
-    );
+    let fingerprint =
+        blake3_hex(format!("{}:{}", pk.mlkem1024_ek_b64, pk.x25519_pk_b64).as_bytes());
 
-    Json(SecurityStatusResponse {
+    let active_devices: i64 =
+        sqlx::query_scalar("SELECT COUNT(*) FROM devices WHERE revoked_at IS NULL")
+            .fetch_one(&state.db)
+            .await
+            .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+
+    let latest_scan_row = sqlx::query(
+        "SELECT scanned_at, components_checked, findings_json
+         FROM vuln_scans
+         ORDER BY scanned_at DESC
+         LIMIT 1",
+    )
+    .fetch_optional(&state.db)
+    .await
+    .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+
+    let latest_vuln_scan = match latest_scan_row {
+        Some(row) => {
+            let scanned_at_str: String = row
+                .try_get("scanned_at")
+                .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+            let components_checked: i64 = row
+                .try_get("components_checked")
+                .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+            let findings_json: String = row
+                .try_get("findings_json")
+                .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+            let findings = serde_json::from_str(&findings_json).unwrap_or_default();
+            Some(ScanReport {
+                scanned_at: chrono::DateTime::parse_from_rfc3339(&scanned_at_str)
+                    .map_or_else(|_| Utc::now(), |dt| dt.with_timezone(&Utc)),
+                components_checked: usize::try_from(components_checked.max(0)).unwrap_or(0),
+                findings,
+            })
+        }
+        None => None,
+    };
+
+    let provider_security_findings = run_provider_security_audit(&state.db)
+        .await
+        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+
+    Ok(Json(SecurityStatusResponse {
         server_side_encryption: CipherSuite::HybridMlKem1024X25519XChaCha20Poly1305,
         pq_key_encapsulation: "ML-KEM-1024 (FIPS 203) + X25519 Hybrid",
+        vault_mode: state.vault_mode,
+        strict_device_auth: !state.auth_config.allow_insecure_dev_auth,
+        active_devices,
         transport_recommendation: "Tailscale WireGuard mesh + per-device authenticated sessions",
         soft_delete_and_versioning: true,
         daily_vuln_monitor_enabled: flags.is_enabled(ModuleId::VulnMonitor),
         public_key_fingerprint_blake3: fingerprint,
-        latest_vuln_scan: None,
-    })
+        latest_vuln_scan,
+        provider_security_findings,
+    }))
+}
+
+#[derive(Debug, Default, Deserialize)]
+struct RunScanRequest {
+    /// When true, skips outbound OSV.dev HTTP requests (useful in air-gapped environments or tests).
+    #[serde(default)]
+    offline_only: bool,
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+struct RunScanResponse {
+    scan_report: ScanReport,
+    provider_security_findings: Vec<EndpointSecurityFinding>,
+}
+
+async fn run_security_scan_handler(
+    State(state): State<AppState>,
+    payload: Option<Json<RunScanRequest>>,
+) -> Result<Json<RunScanResponse>, (StatusCode, String)> {
+    let offline_only = payload.is_some_and(|p| p.0.offline_only);
+    let report = execute_and_persist_vuln_scan(&state.db, offline_only)
+        .await
+        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+    let provider_security_findings = run_provider_security_audit(&state.db)
+        .await
+        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+
+    Ok(Json(RunScanResponse {
+        scan_report: report,
+        provider_security_findings,
+    }))
+}
+
+/// Runs lockfile vulnerability scanning (Cargo.lock + web/package-lock.json) and persists to `SQLite`.
+pub async fn execute_and_persist_vuln_scan(
+    db: &SqlitePool,
+    offline_only: bool,
+) -> anyhow::Result<ScanReport> {
+    let mut components = Vec::new();
+
+    if let Ok(cargo_lock) = std::fs::read_to_string("Cargo.lock") {
+        components.extend(parse_cargo_lock(&cargo_lock));
+    }
+    if let Ok(pkg_lock) = std::fs::read_to_string("web/package-lock.json")
+        && let Ok(parsed) = parse_package_lock(&pkg_lock)
+    {
+        components.extend(parsed);
+    }
+
+    let report = if offline_only || components.is_empty() {
+        ScanReport {
+            scanned_at: Utc::now(),
+            components_checked: components.len(),
+            findings: Vec::new(),
+        }
+    } else {
+        let client = OsvClient::default();
+        client.scan_components(&components).await?
+    };
+
+    let findings_json = serde_json::to_string(&report.findings)?;
+    sqlx::query(
+        "INSERT INTO vuln_scans (scan_id, scanned_at, components_checked, findings_json)
+         VALUES (?1, ?2, ?3, ?4)",
+    )
+    .bind(Uuid::now_v7().to_string())
+    .bind(report.scanned_at.to_rfc3339())
+    .bind(i64::try_from(report.components_checked).unwrap_or(0))
+    .bind(findings_json)
+    .execute(db)
+    .await?;
+
+    Ok(report)
+}
+
+async fn load_provider_configs(db: &SqlitePool) -> anyhow::Result<Vec<ProviderConfig>> {
+    let rows = sqlx::query(
+        "SELECT provider_id, name, kind, base_url, default_model, enabled, allow_external_egress,
+                encrypted_api_key, api_key_masked, timeout_secs, max_response_bytes,
+                openrouter_referer, openrouter_title
+         FROM llm_providers
+         ORDER BY created_at ASC",
+    )
+    .fetch_all(db)
+    .await?;
+
+    let mut providers = Vec::with_capacity(rows.len());
+    for row in rows {
+        let id_str: String = row.try_get("provider_id")?;
+        let kind_str: String = row.try_get("kind")?;
+        let Some(kind) = parse_provider_kind(&kind_str) else {
+            continue;
+        };
+        let base_url: String = row.try_get("base_url")?;
+        let allow_external_egress = row.try_get::<i64, _>("allow_external_egress")? != 0;
+        let locality = validate_provider_endpoint(kind, &base_url, allow_external_egress)
+            .unwrap_or(EndpointLocality::ExternalPublic);
+        let encrypted_api_key: Option<String> = row.try_get("encrypted_api_key")?;
+        let timeout_secs =
+            u64::try_from(row.try_get::<i64, _>("timeout_secs")?.max(5)).unwrap_or(60);
+        let max_response_bytes =
+            usize::try_from(row.try_get::<i64, _>("max_response_bytes")?.max(1024))
+                .unwrap_or(DEFAULT_MAX_RESPONSE_BYTES);
+
+        providers.push(ProviderConfig {
+            id: Uuid::parse_str(&id_str).unwrap_or_else(|_| Uuid::nil()),
+            name: row.try_get("name")?,
+            kind,
+            base_url,
+            default_model: row.try_get("default_model")?,
+            enabled: row.try_get::<i64, _>("enabled")? != 0,
+            allow_external_egress,
+            has_api_key: encrypted_api_key.is_some(),
+            api_key_masked: row.try_get("api_key_masked")?,
+            timeout_secs,
+            max_response_bytes,
+            openrouter_referer: row.try_get("openrouter_referer")?,
+            openrouter_title: row.try_get("openrouter_title")?,
+            locality,
+        });
+    }
+
+    Ok(providers)
+}
+
+async fn run_provider_security_audit(
+    db: &SqlitePool,
+) -> anyhow::Result<Vec<EndpointSecurityFinding>> {
+    let providers = load_provider_configs(db).await?;
+    let targets: Vec<ProviderAuditTarget> = providers
+        .into_iter()
+        .map(|p| ProviderAuditTarget {
+            name: p.name,
+            kind: p.kind.as_str().to_string(),
+            base_url: p.base_url,
+            enabled: p.enabled,
+            has_api_key: p.has_api_key,
+            allow_external_egress: p.allow_external_egress,
+            timeout_secs: p.timeout_secs,
+            max_response_bytes: p.max_response_bytes,
+        })
+        .collect();
+    Ok(audit_llm_providers(&targets))
 }
 
 fn parse_module_id(s: &str) -> Option<ModuleId> {
     ModuleId::all().iter().copied().find(|m| m.as_str() == s)
+}
+
+fn parse_provider_kind(s: &str) -> Option<ProviderKind> {
+    match s {
+        "local_ollama" => Some(ProviderKind::LocalOllama),
+        "openai_compatible" => Some(ProviderKind::OpenAiCompatible),
+        "openrouter" => Some(ProviderKind::OpenRouter),
+        _ => None,
+    }
 }
 
 #[cfg(test)]
@@ -401,7 +1216,6 @@ mod tests {
             .expect("init state");
         let app = build_router(state);
 
-        // 1. Notes starts enabled -> notes.search is visible to LLM
         let resp = app
             .clone()
             .oneshot(
@@ -417,7 +1231,6 @@ mod tests {
         let tools: Vec<ToolDefinition> = serde_json::from_slice(&body).unwrap();
         assert!(tools.iter().any(|t| t.name == "notes.search"));
 
-        // 2. Disable Notes in Settings
         let patch_req = Request::builder()
             .method("PATCH")
             .uri("/api/v1/settings/features")
@@ -429,7 +1242,6 @@ mod tests {
         let resp = app.clone().oneshot(patch_req).await.unwrap();
         assert_eq!(resp.status(), StatusCode::OK);
 
-        // 3. Notes tools are immediately removed from visible LLM tools
         let resp = app
             .clone()
             .oneshot(
@@ -444,7 +1256,6 @@ mod tests {
         let tools_after: Vec<ToolDefinition> = serde_json::from_slice(&body).unwrap();
         assert!(tools_after.iter().all(|t| t.module != ModuleId::Notes));
 
-        // 4. Direct policy evaluation explicitly denies notes.search
         let eval_req = Request::builder()
             .method("POST")
             .uri("/api/v1/llm/evaluate")
@@ -492,5 +1303,360 @@ mod tests {
             decision,
             PolicyDecision::RequireConfirmation { .. }
         ));
+    }
+
+    #[tokio::test]
+    async fn strict_device_auth_enforces_bootstrap_bearer_tailscale_and_revocation() {
+        let state = AppState::initialize_with_options(ServerInitOptions {
+            database_url: "sqlite::memory:".into(),
+            auth_config: AuthConfig {
+                allow_insecure_dev_auth: false,
+                allowed_tailscale_user: Some("owner@tailnet.example".into()),
+            },
+            vault_keyfile_path: None,
+            vault_passphrase: None,
+        })
+        .await
+        .expect("init strict auth state");
+        let app = build_router(state);
+
+        // 1. Missing Tailscale header -> 403 Forbidden
+        let resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/api/v1/settings/features")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::FORBIDDEN);
+
+        // 2. Correct Tailscale header but no device token -> 401 Unauthorized
+        let resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/api/v1/settings/features")
+                    .header("tailscale-user-login", "owner@tailnet.example")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::UNAUTHORIZED);
+
+        // 3. First-device bootstrap enrollment succeeds and returns bearer token
+        let resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/v1/devices")
+                    .header("content-type", "application/json")
+                    .header("tailscale-user-login", "owner@tailnet.example")
+                    .body(Body::from(
+                        json!({ "name": "Pixel 9", "platform": "android" }).to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::CREATED);
+        let body = resp.into_body().collect().await.unwrap().to_bytes();
+        let enrolled: RegisterDeviceResponse = serde_json::from_slice(&body).unwrap();
+
+        // 4. Bearer token grants access
+        let resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/api/v1/settings/features")
+                    .header("tailscale-user-login", "owner@tailnet.example")
+                    .header("authorization", format!("Bearer {}", enrolled.bearer_token))
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+
+        // 5. Revoking the device immediately invalidates its token
+        let resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("DELETE")
+                    .uri(format!("/api/v1/devices/{}", enrolled.device.device_id))
+                    .header("tailscale-user-login", "owner@tailnet.example")
+                    .header("authorization", format!("Bearer {}", enrolled.bearer_token))
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::NO_CONTENT);
+
+        let resp = app
+            .oneshot(
+                Request::builder()
+                    .uri("/api/v1/settings/features")
+                    .header("tailscale-user-login", "owner@tailnet.example")
+                    .header("authorization", format!("Bearer {}", enrolled.bearer_token))
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::UNAUTHORIZED);
+    }
+
+    #[tokio::test]
+    async fn openrouter_provider_seals_api_key_blocks_ssrf_and_audits_security() {
+        let state = AppState::initialize("sqlite::memory:")
+            .await
+            .expect("init state");
+        let db = state.db.clone();
+        let app = build_router(state);
+
+        // 1. SSRF / insecure HTTP endpoint is rejected at creation time
+        let bad_resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/v1/llm/providers")
+                    .header("content-type", "application/json")
+                    .body(Body::from(
+                        json!({
+                            "name": "ssrf-attempt",
+                            "kind": "openai_compatible",
+                            "base_url": "http://169.254.169.254/latest/meta-data",
+                            "default_model": "gpt-4o-mini",
+                            "allow_external_egress": true
+                        })
+                        .to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(bad_resp.status(), StatusCode::BAD_REQUEST);
+
+        // 2. Valid OpenRouter provider seals API key in PQ vault and masks it in response
+        let raw_secret = "sk-or-v1-supersecretkey9876";
+        let resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/v1/llm/providers")
+                    .header("content-type", "application/json")
+                    .body(Body::from(
+                        json!({
+                            "name": "openrouter-main",
+                            "kind": "openrouter",
+                            "default_model": "anthropic/claude-3.5-sonnet",
+                            "enabled": true,
+                            "allow_external_egress": true,
+                            "api_key": raw_secret,
+                            "openrouter_title": "MiLife Personal Hub"
+                        })
+                        .to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::CREATED);
+        let body_bytes = resp.into_body().collect().await.unwrap().to_bytes();
+        let body_str = String::from_utf8_lossy(&body_bytes);
+        assert!(!body_str.contains(raw_secret));
+        let created: ProviderConfig = serde_json::from_slice(&body_bytes).unwrap();
+        assert!(created.has_api_key);
+        assert_eq!(created.api_key_masked.as_deref(), Some("••••9876"));
+
+        // 3. Raw secret must NEVER appear plaintext in SQLite
+        let stored_cipher: String = sqlx::query_scalar(
+            "SELECT encrypted_api_key FROM llm_providers WHERE name = 'openrouter-main'",
+        )
+        .fetch_one(&db)
+        .await
+        .unwrap();
+        assert!(!stored_cipher.contains(raw_secret));
+        assert!(stored_cipher.contains("hybrid_ml_kem1024_x25519_x_cha_cha20_poly1305"));
+
+        // 4. Security status includes provider audit findings and offline scan works
+        let scan_resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/v1/security/scan")
+                    .header("content-type", "application/json")
+                    .body(Body::from(json!({ "offline_only": true }).to_string()))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(scan_resp.status(), StatusCode::OK);
+        let scan_bytes = scan_resp.into_body().collect().await.unwrap().to_bytes();
+        let scan_out: RunScanResponse = serde_json::from_slice(&scan_bytes).unwrap();
+        assert!(
+            scan_out
+                .provider_security_findings
+                .iter()
+                .any(|f| f.check_id == "LLM-EGRESS-001")
+        );
+    }
+
+    #[tokio::test]
+    #[allow(clippy::too_many_lines)]
+    async fn sync_push_enforces_optimistic_concurrency_versioning_tombstones_and_feature_flags() {
+        let state = AppState::initialize("sqlite::memory:")
+            .await
+            .expect("init state");
+        let db = state.db.clone();
+        let app = build_router(state);
+        let record_id = Uuid::now_v7();
+
+        // 1. Create v1
+        let push_v1 = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/v1/sync/push")
+                    .header("content-type", "application/json")
+                    .body(Body::from(
+                        json!({
+                            "record_id": record_id,
+                            "module": "notes",
+                            "entity_type": "note",
+                            "expected_version": 0,
+                            "payload_json": { "title": "First", "body": "Hello PQ" }
+                        })
+                        .to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(push_v1.status(), StatusCode::OK);
+        let v1_resp: SyncPushResponse =
+            serde_json::from_slice(&push_v1.into_body().collect().await.unwrap().to_bytes())
+                .unwrap();
+        assert_eq!(v1_resp.version, 1);
+
+        // 2. Stale expected_version=0 -> 409 Conflict
+        let conflict = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/v1/sync/push")
+                    .header("content-type", "application/json")
+                    .body(Body::from(
+                        json!({
+                            "record_id": record_id,
+                            "module": "notes",
+                            "entity_type": "note",
+                            "expected_version": 0,
+                            "payload_json": { "title": "Stale" }
+                        })
+                        .to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(conflict.status(), StatusCode::CONFLICT);
+
+        // 3. Soft-delete v2 snapshots v1 into record_versions and emits tombstone
+        let delete_v2 = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/v1/sync/push")
+                    .header("content-type", "application/json")
+                    .body(Body::from(
+                        json!({
+                            "record_id": record_id,
+                            "module": "notes",
+                            "entity_type": "note",
+                            "expected_version": 1,
+                            "delete": true
+                        })
+                        .to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(delete_v2.status(), StatusCode::OK);
+
+        let version_count: i64 =
+            sqlx::query_scalar("SELECT COUNT(*) FROM record_versions WHERE record_id = ?1")
+                .bind(record_id.to_string())
+                .fetch_one(&db)
+                .await
+                .unwrap();
+        assert_eq!(version_count, 1);
+
+        // 4. Delta sync pull returns both changes with monotonic cursor
+        let pull = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/api/v1/sync/changes?since=0")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        let batch: SyncBatch =
+            serde_json::from_slice(&pull.into_body().collect().await.unwrap().to_bytes()).unwrap();
+        assert_eq!(batch.changes.len(), 2);
+        assert!(batch.changes[1].meta.is_deleted());
+
+        // 5. Disabled module blocks sync push (403) without deleting stored versions
+        let _ = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("PATCH")
+                    .uri("/api/v1/settings/features")
+                    .header("content-type", "application/json")
+                    .body(Body::from(
+                        json!({ "updates": { "notes": false } }).to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+
+        let blocked = app
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/v1/sync/push")
+                    .header("content-type", "application/json")
+                    .body(Body::from(
+                        json!({
+                            "record_id": Uuid::now_v7(),
+                            "module": "notes",
+                            "entity_type": "note",
+                            "expected_version": 0,
+                            "payload_json": { "title": "Blocked" }
+                        })
+                        .to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(blocked.status(), StatusCode::FORBIDDEN);
     }
 }

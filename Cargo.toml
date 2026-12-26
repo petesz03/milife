@@ -34,6 +34,7 @@ tower = "0.5"
 tower-http = { version = "0.6", features = ["trace", "cors", "fs", "limit", "set-header"] }
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter", "json"] }
+url = "2.5"
 uuid = { version = "1.16", features = ["v4", "v7", "serde"] }
 x25519-dalek = { version = "2.0", features = ["static_secrets"] }
 zeroize = { version = "1.8", features = ["derive"] }

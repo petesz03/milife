@@ -1,0 +1,22 @@
+[book]
+title = "MiLife Documentation"
+authors = ["petesz03"]
+description = "User and Developer Guide for MiLife — self-hosted, post-quantum encrypted personal productivity and LLM hub over Tailscale."
+language = "en"
+src = "src"
+
+[build]
+build-dir = "../site"
+create-missing = false
+
+[output.html]
+default-theme = "navy"
+preferred-dark-theme = "navy"
+git-repository-url = "https://github.com/petesz03/milife"
+edit-url-template = "https://github.com/petesz03/milife/edit/main/docs/{path}"
+site-url = "/milife/"
+
+[output.html.search]
+enable = true
+limit-results = 30
+use-boolean-and = true

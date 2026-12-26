@@ -99,10 +99,18 @@
      - **Taint Badge:** Clearly alerts user when untrusted content entered the chat, with explanation of escalated confirmation rules.
    - Interactive **Confirmation Card** displaying exact tool name, target module, risk tier, human-readable diff/payload preview, Approve Once / Reject controls, backed by single-use BLAKE3 argument-bound tokens.
    - Full Audit Log viewer with one-click Undo for reversible LLM actions.
-3. **LLM Provider Abstraction & CPU Compute Queue**
-   - `LlmProvider` trait supporting local **Ollama / `llama.cpp`** (default, 3B–4B Q4_K_M models tuned for 4 cores / 8 GB RAM with auto-unload on idle) plus strictly opt-in external API providers (requires explicit `AdminSecurity` toggle + warning banner).
+3. **LLM Provider Abstraction (Local, OpenAI-Compatible & OpenRouter) & CPU Compute Queue**
+   - `LlmProvider` trait & encrypted provider registry supporting:
+     - **Local Ollama / `llama.cpp`** (default, on-host 3B–4B Q4_K_M models tuned for 4 cores / 8 GB RAM with auto-unload on idle).
+     - **OpenAI-Compatible Endpoints** (self-hosted `llama-server`/vLLM/LM Studio or remote OpenAI-compatible APIs).
+     - **OpenRouter** (`https://openrouter.ai/api/v1` with optional `HTTP-Referer` / `X-Title` headers).
+   - **Endpoint Security & Vulnerability Auditing:**
+     - Strict URL validation (HTTPS required for remote endpoints; rejects embedded URL credentials and cloud-metadata/link-local SSRF targets).
+     - Provider API keys stored encrypted in the Hybrid PQ vault (never logged or returned in plaintext).
+     - Strict TLS certificate verification (`rustls`), bounded timeouts, response byte caps, and `PolicyEngine` validation on all tool calls returned by external models.
+     - Automated `milife-vuln` checks auditing configured endpoints (TLS/HTTPS posture, auth requirements, external data-egress warnings) alongside daily OSV/RustSec scans of `reqwest`/`rustls`/JSON dependencies.
    - MCP server endpoint (`stdio` / Streamable HTTP over Tailscale) routed through the exact same `PolicyEngine` and `FeatureFlags`.
-   - Bounded single-slot heavy-compute queue (`tokio::sync::Semaphore(1)`) so LLM inference, Whisper transcription, and RAG indexing never contend for RAM or cause OOM.
+   - Bounded single-slot heavy-compute queue (`tokio::sync::Semaphore(1)`) so local LLM inference, Whisper transcription, and RAG indexing never contend for RAM or cause OOM.
 4. **Voice Memos Module (`ModuleId::VoiceMemos`)**
    - Record audio on Android (quick widget / in-app button) or desktop microphone, encrypted in blob store.
    - Background CPU transcription via sandboxed `whisper.cpp` (base/small quantized model), producing searchable transcripts + optional LLM triage ("create a task / diary entry / note from this memo").

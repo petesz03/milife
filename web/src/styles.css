@@ -187,3 +187,60 @@ button:hover {
 .kv dd {
   margin: 0;
 }
+
+.card-header-row {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  gap: 1rem;
+  margin-bottom: 0.75rem;
+}
+
+.card-header-row h2 {
+  margin: 0;
+}
+
+.provider-form {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(210px, 1fr));
+  gap: 0.65rem;
+  margin: 0.75rem 0 1rem;
+  align-items: center;
+}
+
+.provider-form input[type="text"],
+.provider-form input[type="url"],
+.provider-form input[type="password"],
+.provider-form select {
+  background: #0d1117;
+  color: #e6edf3;
+  border: 1px solid #30363d;
+  border-radius: 8px;
+  padding: 0.5rem 0.65rem;
+  font-size: 0.9rem;
+}
+
+.btn-danger {
+  background: #9e2a2b;
+}
+
+.btn-danger:hover {
+  background: #c93b3b;
+}
+
+.sev-critical,
+.sev-high {
+  border-color: #f85149;
+  color: #ffb4ae;
+}
+
+.sev-medium {
+  border-color: #d29922;
+  color: #f2cc60;
+}
+
+.sev-info,
+.sev-low {
+  border-color: #388bfd;
+  color: #79c0ff;
+}
