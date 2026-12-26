@@ -125,95 +125,122 @@ pub struct ToolRegistry {
     tools: Vec<ToolDefinition>,
 }
 
+const CORE_TOOLS: &[(&str, ModuleId, &str, RiskTier, bool)] = &[
+    (
+        "notes.search",
+        ModuleId::Notes,
+        "Search notes using keyword and semantic local RAG",
+        RiskTier::Read,
+        false,
+    ),
+    (
+        "notes.create_or_update",
+        ModuleId::Notes,
+        "Create or update a versioned note",
+        RiskTier::ReversibleWrite,
+        false,
+    ),
+    (
+        "calendar.list_events",
+        ModuleId::Calendar,
+        "List upcoming calendar events",
+        RiskTier::Read,
+        false,
+    ),
+    (
+        "calendar.send_invite",
+        ModuleId::Calendar,
+        "Send or update a calendar invite with external attendees",
+        RiskTier::ExternalEgress,
+        false,
+    ),
+    (
+        "diary.append_entry",
+        ModuleId::Diary,
+        "Append a new timestamped diary or life event record",
+        RiskTier::ReversibleWrite,
+        false,
+    ),
+    (
+        "diary.edit_historical",
+        ModuleId::Diary,
+        "Modify or delete a historical diary entry",
+        RiskTier::Destructive,
+        false,
+    ),
+    (
+        "tasks.upsert",
+        ModuleId::TasksHabits,
+        "Create, update, or check off a task or habit entry",
+        RiskTier::ReversibleWrite,
+        false,
+    ),
+    (
+        "web_clipper.search",
+        ModuleId::WebClipper,
+        "Search clipped external webpages (taints session context)",
+        RiskTier::Read,
+        true,
+    ),
+    (
+        "web_clipper.fetch_url",
+        ModuleId::WebClipper,
+        "Fetch and sanitize an external webpage for archival",
+        RiskTier::ExternalEgress,
+        true,
+    ),
+    (
+        "voice_memos.list",
+        ModuleId::VoiceMemos,
+        "List voice memos and transcripts",
+        RiskTier::Read,
+        false,
+    ),
+    (
+        "gmail.search_messages",
+        ModuleId::EmailGmail,
+        "Search synced Gmail messages (taints session context)",
+        RiskTier::Read,
+        true,
+    ),
+    (
+        "gmail.send_message",
+        ModuleId::EmailGmail,
+        "Send an email via Gmail OAuth",
+        RiskTier::ExternalEgress,
+        false,
+    ),
+    (
+        "files.permanent_delete",
+        ModuleId::Files,
+        "Permanently purge a file bypassing soft-delete trash",
+        RiskTier::Destructive,
+        false,
+    ),
+    (
+        "media.batch_transcode",
+        ModuleId::Media,
+        "Run batch video preview transcoding job",
+        RiskTier::HeavyCompute,
+        false,
+    ),
+];
+
 impl ToolRegistry {
     #[must_use]
     pub fn with_core_tools() -> Self {
-        let tools = vec![
-            ToolDefinition {
-                name: "notes.search".into(),
-                module: ModuleId::Notes,
-                description: "Search notes using keyword and semantic local RAG".into(),
-                risk_tier: RiskTier::Read,
-                taints_session_on_read: false,
-            },
-            ToolDefinition {
-                name: "notes.create_or_update".into(),
-                module: ModuleId::Notes,
-                description: "Create or update a versioned note".into(),
-                risk_tier: RiskTier::ReversibleWrite,
-                taints_session_on_read: false,
-            },
-            ToolDefinition {
-                name: "calendar.list_events".into(),
-                module: ModuleId::Calendar,
-                description: "List upcoming calendar events".into(),
-                risk_tier: RiskTier::Read,
-                taints_session_on_read: false,
-            },
-            ToolDefinition {
-                name: "calendar.send_invite".into(),
-                module: ModuleId::Calendar,
-                description: "Send or update a calendar invite with external attendees".into(),
-                risk_tier: RiskTier::ExternalEgress,
-                taints_session_on_read: false,
-            },
-            ToolDefinition {
-                name: "diary.append_entry".into(),
-                module: ModuleId::Diary,
-                description: "Append a new timestamped diary or life event record".into(),
-                risk_tier: RiskTier::ReversibleWrite,
-                taints_session_on_read: false,
-            },
-            ToolDefinition {
-                name: "diary.edit_historical".into(),
-                module: ModuleId::Diary,
-                description: "Modify or delete a historical diary entry".into(),
-                risk_tier: RiskTier::Destructive,
-                taints_session_on_read: false,
-            },
-            ToolDefinition {
-                name: "tasks.upsert".into(),
-                module: ModuleId::TasksHabits,
-                description: "Create, update, or check off a task or habit entry".into(),
-                risk_tier: RiskTier::ReversibleWrite,
-                taints_session_on_read: false,
-            },
-            ToolDefinition {
-                name: "web_clipper.fetch_url".into(),
-                module: ModuleId::WebClipper,
-                description: "Fetch and sanitize an external webpage for archival".into(),
-                risk_tier: RiskTier::ExternalEgress,
-                taints_session_on_read: true,
-            },
-            ToolDefinition {
-                name: "gmail.search_messages".into(),
-                module: ModuleId::EmailGmail,
-                description: "Search synced Gmail messages (taints session context)".into(),
-                risk_tier: RiskTier::Read,
-                taints_session_on_read: true,
-            },
-            ToolDefinition {
-                name: "gmail.send_message".into(),
-                module: ModuleId::EmailGmail,
-                description: "Send an email via Gmail OAuth".into(),
-                risk_tier: RiskTier::ExternalEgress,
-                taints_session_on_read: false,
-            },
-            ToolDefinition {
-                name: "files.permanent_delete".into(),
-                module: ModuleId::Files,
-                description: "Permanently purge a file bypassing soft-delete trash".into(),
-                risk_tier: RiskTier::Destructive,
-                taints_session_on_read: false,
-            },
-            ToolDefinition {
-                name: "media.batch_transcode".into(),
-                module: ModuleId::Media,
-                description: "Run batch video preview transcoding job".into(),
-                risk_tier: RiskTier::HeavyCompute,
-                taints_session_on_read: false,
-            },
-        ];
+        let tools = CORE_TOOLS
+            .iter()
+            .map(
+                |&(name, module, description, risk_tier, taints_session_on_read)| ToolDefinition {
+                    name: name.into(),
+                    module,
+                    description: description.into(),
+                    risk_tier,
+                    taints_session_on_read,
+                },
+            )
+            .collect();
         Self { tools }
     }
 

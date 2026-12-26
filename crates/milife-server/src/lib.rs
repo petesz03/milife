@@ -1,9 +1,13 @@
 //! `MiLife` HTTP API server (Axum + `SQLite` WAL + Hybrid PQ crypto + LLM policy gateway).
 
 pub mod auth;
+pub mod chat;
 pub mod clipper;
+pub mod mcp;
 pub mod modules;
 pub mod records;
+pub mod search;
+pub mod voice;
 
 use axum::{
     Json, Router,
@@ -32,7 +36,7 @@ use sqlx::{Row, SqlitePool, sqlite::SqlitePoolOptions};
 use std::collections::BTreeMap;
 use std::path::PathBuf;
 use std::sync::Arc;
-use tokio::sync::RwLock;
+use tokio::sync::{RwLock, Semaphore};
 use tower_http::trace::TraceLayer;
 use uuid::Uuid;
 
@@ -40,6 +44,7 @@ use crate::auth::{AuthenticatedDevice, auth_middleware};
 
 const INIT_SQL: &str = include_str!("../migrations/0001_init.sql");
 const PHASE1_SQL: &str = include_str!("../migrations/0002_phase1_auth_providers.sql");
+const PHASE3_SQL: &str = include_str!("../migrations/0003_phase3_chat_rag_voice.sql");
 
 /// Authentication policy for `milife-server`.
 #[derive(Debug, Clone, Default)]
@@ -77,6 +82,8 @@ pub struct AppState {
     pub vault_keypair: Arc<HybridKeypair>,
     pub vault_mode: VaultPersistenceMode,
     pub auth_config: Arc<AuthConfig>,
+    /// Single-slot heavy-compute queue protecting the 4-core / 8 GB RAM host from OOM.
+    pub compute_semaphore: Arc<Semaphore>,
 }
 
 impl AppState {
@@ -112,7 +119,7 @@ impl AppState {
             .execute(&db)
             .await?;
 
-        for migration in [INIT_SQL, PHASE1_SQL] {
+        for migration in [INIT_SQL, PHASE1_SQL, PHASE3_SQL] {
             for stmt in migration.split(';') {
                 let trimmed = stmt.trim();
                 if !trimmed.is_empty() {
@@ -154,6 +161,7 @@ impl AppState {
             vault_keypair: Arc::new(vault_keypair),
             vault_mode,
             auth_config: Arc::new(options.auth_config),
+            compute_semaphore: Arc::new(Semaphore::new(1)),
         })
     }
 }
@@ -205,6 +213,10 @@ pub fn build_router(state: AppState) -> Router {
         .route("/api/v1/trash", get(records::list_trash_handler))
         .merge(modules::router())
         .merge(clipper::router())
+        .merge(search::router())
+        .merge(chat::router())
+        .merge(mcp::router())
+        .merge(voice::router())
         .layer(middleware::from_fn_with_state(
             state.clone(),
             auth_middleware,
@@ -1135,7 +1147,7 @@ pub async fn execute_and_persist_vuln_scan(
     Ok(report)
 }
 
-async fn load_provider_configs(db: &SqlitePool) -> anyhow::Result<Vec<ProviderConfig>> {
+pub(crate) async fn load_provider_configs(db: &SqlitePool) -> anyhow::Result<Vec<ProviderConfig>> {
     let rows = sqlx::query(
         "SELECT provider_id, name, kind, base_url, default_model, enabled, allow_external_egress,
                 encrypted_api_key, api_key_masked, timeout_secs, max_response_bytes,

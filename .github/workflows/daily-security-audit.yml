@@ -12,6 +12,10 @@ on:
       - "web/package-lock.json"
       - "deny.toml"
 
+permissions:
+  contents: read
+  checks: write
+
 jobs:
   rust-advisories:
     name: RustSec & Cargo Deny Audit

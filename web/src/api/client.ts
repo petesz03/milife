@@ -1,5 +1,8 @@
 import type {
+  AuditEventView,
   CalendarEventData,
+  ChatSessionDetail,
+  ChatSessionView,
   CreateProviderPayload,
   DeviceSummary,
   DiaryEventKind,
@@ -10,9 +13,12 @@ import type {
   HabitRecord,
   ModuleId,
   NoteData,
+  PermissionLevel,
   ProviderConfig,
   RegisterDeviceResponse,
+  SearchResponse,
   SecurityStatus,
+  SendMessageResponse,
   SessionPolicy,
   StoredRecord,
   SyncBatch,
@@ -22,6 +28,7 @@ import type {
   ToolDefinition,
   TrashItem,
   VersionEntry,
+  VoiceMemoSummary,
   WebClipData,
 } from "../types/hub";
 
@@ -235,4 +242,86 @@ export const hubApi = {
       `/api/v1/records/${encodeURIComponent(recordId)}/restore`,
       { method: "POST" },
     ),
+
+  // Phase 3: Unified Search & Local RAG
+  search: (query: string, limit = 15) =>
+    requestJson<SearchResponse>(
+      `/api/v1/search?q=${encodeURIComponent(query)}&limit=${limit}`,
+    ),
+
+  // Phase 3: Unified Chat & Confirmation Cards
+  listChatSessions: () => requestJson<ChatSessionView[]>("/api/v1/chat/sessions"),
+  createChatSession: (payload: {
+    title?: string;
+    permission_level?: PermissionLevel;
+    require_confirmation_for_all_tools?: boolean;
+  }) =>
+    requestJson<ChatSessionView>("/api/v1/chat/sessions", {
+      method: "POST",
+      body: JSON.stringify(payload),
+    }),
+  getChatSession: (id: string) =>
+    requestJson<ChatSessionDetail>(`/api/v1/chat/sessions/${encodeURIComponent(id)}`),
+  updateChatSession: (
+    id: string,
+    patch: {
+      title?: string;
+      permission_level?: PermissionLevel;
+      require_confirmation_for_all_tools?: boolean;
+    },
+  ) =>
+    requestJson<ChatSessionView>(`/api/v1/chat/sessions/${encodeURIComponent(id)}`, {
+      method: "PATCH",
+      body: JSON.stringify(patch),
+    }),
+  deleteChatSession: (id: string) =>
+    requestJson<void>(`/api/v1/chat/sessions/${encodeURIComponent(id)}`, { method: "DELETE" }),
+  sendChatMessage: (
+    sessionId: string,
+    payload: { content: string; provider_id?: string; use_rag?: boolean },
+  ) =>
+    requestJson<SendMessageResponse>(
+      `/api/v1/chat/sessions/${encodeURIComponent(sessionId)}/messages`,
+      {
+        method: "POST",
+        body: JSON.stringify(payload),
+      },
+    ),
+  approveConfirmation: (tokenId: string) =>
+    requestJson<Record<string, unknown>>(
+      `/api/v1/chat/confirmations/${encodeURIComponent(tokenId)}/approve`,
+      { method: "POST" },
+    ),
+  rejectConfirmation: (tokenId: string) =>
+    requestJson<void>(`/api/v1/chat/confirmations/${encodeURIComponent(tokenId)}/reject`, {
+      method: "POST",
+    }),
+  listAuditLog: () => requestJson<AuditEventView[]>("/api/v1/audit"),
+
+  // Phase 3: Voice Memos
+  listVoiceMemos: () => requestJson<VoiceMemoSummary[]>("/api/v1/voice-memos"),
+  createVoiceMemo: (payload: {
+    title: string;
+    duration_secs?: number;
+    mime_type?: string;
+    audio_b64?: string;
+    transcript?: string;
+    tags?: string[];
+  }) =>
+    requestJson<Record<string, unknown>>("/api/v1/voice-memos", {
+      method: "POST",
+      body: JSON.stringify(payload),
+    }),
+  transcribeVoiceMemo: (id: string) =>
+    requestJson<Record<string, unknown>>(
+      `/api/v1/voice-memos/${encodeURIComponent(id)}/transcribe`,
+      { method: "POST" },
+    ),
+  triageVoiceMemo: (id: string, target: "note" | "diary" | "task") =>
+    requestJson<Record<string, unknown>>(`/api/v1/voice-memos/${encodeURIComponent(id)}/triage`, {
+      method: "POST",
+      body: JSON.stringify({ target }),
+    }),
+  deleteVoiceMemo: (id: string) =>
+    requestJson<void>(`/api/v1/voice-memos/${encodeURIComponent(id)}`, { method: "DELETE" }),
 };
