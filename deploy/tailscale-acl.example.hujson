@@ -1,0 +1,30 @@
+// Example Tailscale ACL policy restricting MiLife Hub (port 8443 / HTTPS via tailscale serve)
+// strictly to your own tagged personal devices.
+{
+  "tagOwners": {
+    "tag:milife-hub": ["autogroup:owner"],
+    "tag:milife-client": ["autogroup:owner"]
+  },
+  "acls": [
+    {
+      // Allow ONLY your personal client devices to reach the MiLife Hub HTTPS/API port.
+      "action": "accept",
+      "src": ["tag:milife-client"],
+      "dst": ["tag:milife-hub:443", "tag:milife-hub:8443"]
+    },
+    {
+      // Optional SSH administration strictly from your own owner account.
+      "action": "accept",
+      "src": ["autogroup:owner"],
+      "dst": ["tag:milife-hub:22"]
+    }
+  ],
+  "ssh": [
+    {
+      "action": "check",
+      "src": ["autogroup:owner"],
+      "dst": ["tag:milife-hub"],
+      "users": ["autogroup:nonroot"]
+    }
+  ]
+}

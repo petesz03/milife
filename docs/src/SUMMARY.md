@@ -9,6 +9,7 @@
 - [LLM Providers (Local, OpenAI-Compatible & OpenRouter)](user-guide/llm-providers.md)
 - [Privacy, Feature Toggles & Permissions](user-guide/privacy-and-permissions.md)
 - [Encrypted Backups & Restore Drills](user-guide/backups-and-recovery.md)
+- [24/7 Host Deployment & Hardening](user-guide/deployment-24x7.md)
 
 # Developer Guide
 
