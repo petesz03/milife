@@ -1,6 +1,7 @@
 //! `MiLife` HTTP API server (Axum + `SQLite` WAL + Hybrid PQ crypto + LLM policy gateway).
 
 pub mod auth;
+pub mod backups;
 pub mod chat;
 pub mod clipper;
 pub mod gmail;
@@ -30,8 +31,9 @@ use milife_llm::{
     },
 };
 use milife_vuln::{
-    EndpointSecurityFinding, OsvClient, ProviderAuditTarget, ScanReport, audit_llm_providers,
-    parse_cargo_lock, parse_package_lock,
+    EndpointSecurityFinding, HostBinaryInfo, OsvClient, ProviderAuditTarget, ScanReport,
+    audit_llm_providers, host_binaries_to_components, inventory_host_binaries, parse_cargo_lock,
+    parse_package_lock,
 };
 use serde::{Deserialize, Serialize};
 use sqlx::{Row, SqlitePool, sqlite::SqlitePoolOptions};
@@ -49,6 +51,7 @@ const PHASE1_SQL: &str = include_str!("../migrations/0002_phase1_auth_providers.
 const PHASE3_SQL: &str = include_str!("../migrations/0003_phase3_chat_rag_voice.sql");
 const PHASE4_SQL: &str = include_str!("../migrations/0004_phase4_files_media.sql");
 const PHASE5_SQL: &str = include_str!("../migrations/0005_phase5_gmail.sql");
+const PHASE6_SQL: &str = include_str!("../migrations/0006_phase6_backups.sql");
 
 /// Authentication policy for `milife-server`.
 #[derive(Debug, Clone, Default)]
@@ -129,7 +132,9 @@ impl AppState {
             .execute(&db)
             .await?;
 
-        for migration in [INIT_SQL, PHASE1_SQL, PHASE3_SQL, PHASE4_SQL, PHASE5_SQL] {
+        for migration in [
+            INIT_SQL, PHASE1_SQL, PHASE3_SQL, PHASE4_SQL, PHASE5_SQL, PHASE6_SQL,
+        ] {
             for stmt in migration.split(';') {
                 let trimmed = stmt.trim();
                 if !trimmed.is_empty() {
@@ -233,6 +238,7 @@ pub fn build_router(state: AppState) -> Router {
         .merge(modules::router())
         .merge(clipper::router())
         .merge(gmail::router())
+        .merge(backups::router())
         .merge(search::router())
         .merge(chat::router())
         .merge(mcp::router())
@@ -1028,6 +1034,7 @@ struct SecurityStatusResponse {
     public_key_fingerprint_blake3: String,
     latest_vuln_scan: Option<ScanReport>,
     provider_security_findings: Vec<EndpointSecurityFinding>,
+    host_binaries: Vec<HostBinaryInfo>,
 }
 
 async fn security_status_handler(
@@ -1079,6 +1086,7 @@ async fn security_status_handler(
     let provider_security_findings = run_provider_security_audit(&state.db)
         .await
         .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+    let host_binaries = inventory_host_binaries();
 
     Ok(Json(SecurityStatusResponse {
         server_side_encryption: CipherSuite::HybridMlKem1024X25519XChaCha20Poly1305,
@@ -1092,6 +1100,7 @@ async fn security_status_handler(
         public_key_fingerprint_blake3: fingerprint,
         latest_vuln_scan,
         provider_security_findings,
+        host_binaries,
     }))
 }
 
@@ -1126,7 +1135,8 @@ async fn run_security_scan_handler(
     }))
 }
 
-/// Runs lockfile vulnerability scanning (Cargo.lock + web/package-lock.json) and persists to `SQLite`.
+/// Runs lockfile & host-binary vulnerability scanning (`Cargo.lock`, `web/package-lock.json`,
+/// `restic`, `rclone`, `ffmpeg`, `tailscale`, `ollama`) and persists results to `SQLite`.
 pub async fn execute_and_persist_vuln_scan(
     db: &SqlitePool,
     offline_only: bool,
@@ -1141,6 +1151,7 @@ pub async fn execute_and_persist_vuln_scan(
     {
         components.extend(parsed);
     }
+    components.extend(host_binaries_to_components(&inventory_host_binaries()));
 
     let report = if offline_only || components.is_empty() {
         ScanReport {

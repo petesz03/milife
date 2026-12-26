@@ -1,5 +1,9 @@
 import type {
   AuditEventView,
+  BackupActionResponse,
+  BackupConfigView,
+  BackupStatusResponse,
+  BackupTargetKind,
   CalendarEventData,
   ChatSessionDetail,
   ChatSessionView,
@@ -375,5 +379,33 @@ export const hubApi = {
     requestJson<Record<string, unknown>>("/api/v1/email/drafts", {
       method: "POST",
       body: JSON.stringify(payload),
+    }),
+
+  // Phase 6: Optional Encrypted Backups & Restore Drills
+  getBackupStatus: () => requestJson<BackupStatusResponse>("/api/v1/backups/status"),
+  updateBackupConfig: (payload: {
+    target_kind: BackupTargetKind;
+    repository_target: string;
+    rclone_remote?: string;
+    schedule_cron?: string;
+    retention_keep_daily?: number;
+    retention_keep_weekly?: number;
+    repository_password?: string;
+  }) =>
+    requestJson<BackupConfigView>("/api/v1/backups/config", {
+      method: "PUT",
+      body: JSON.stringify(payload),
+    }),
+  runBackup: () =>
+    requestJson<BackupActionResponse>("/api/v1/backups/run", {
+      method: "POST",
+    }),
+  verifyBackup: () =>
+    requestJson<BackupActionResponse>("/api/v1/backups/verify", {
+      method: "POST",
+    }),
+  runRestoreDrill: () =>
+    requestJson<BackupActionResponse>("/api/v1/backups/restore-drill", {
+      method: "POST",
     }),
 };

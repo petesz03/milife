@@ -401,6 +401,105 @@ fn audit_auth_egress_and_limits(
     }
 }
 
+/// Detected host-installed utility binary tracked in daily vulnerability monitoring.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct HostBinaryInfo {
+    pub name: String,
+    pub installed: bool,
+    pub version: Option<String>,
+    pub ecosystem: String,
+}
+
+/// Extracts the first semantic-like version token (e.g. `0.17.3`, `1.68.2`) from command output.
+#[must_use]
+pub fn extract_version_token(output: &str) -> Option<String> {
+    for token in output.split_whitespace() {
+        let trimmed = token
+            .trim_start_matches('v')
+            .trim_matches(|c: char| !c.is_ascii_alphanumeric() && c != '.' && c != '-');
+        let parts: Vec<&str> = trimmed.split('.').collect();
+        if parts.len() >= 2
+            && parts[0].chars().all(|c| c.is_ascii_digit())
+            && !parts[0].is_empty()
+            && parts[1]
+                .chars()
+                .take_while(|c| *c != '-')
+                .all(|c| c.is_ascii_digit())
+            && !parts[1].is_empty()
+        {
+            return Some(trimmed.to_string());
+        }
+    }
+    None
+}
+
+/// Probes known host helper binaries (`restic`, `rclone`, `ffmpeg`, `tailscale`, `ollama`)
+/// safely via literal `Command::arg` invocations (never via a shell).
+#[must_use]
+pub fn inventory_host_binaries() -> Vec<HostBinaryInfo> {
+    const PROBES: [(&str, &str, &str); 5] = [
+        ("restic", "version", "Go"),
+        ("rclone", "version", "Go"),
+        ("ffmpeg", "-version", "host-binary"),
+        ("tailscale", "version", "Go"),
+        ("ollama", "--version", "Go"),
+    ];
+
+    PROBES
+        .iter()
+        .map(|(bin, flag, ecosystem)| {
+            let output = std::process::Command::new(bin).arg(flag).output();
+            match output {
+                Ok(out) if out.status.success() => {
+                    let combined = format!(
+                        "{}\n{}",
+                        String::from_utf8_lossy(&out.stdout),
+                        String::from_utf8_lossy(&out.stderr)
+                    );
+                    let first_line = combined.lines().next().unwrap_or_default();
+                    HostBinaryInfo {
+                        name: (*bin).to_string(),
+                        installed: true,
+                        version: extract_version_token(first_line)
+                            .or_else(|| extract_version_token(&combined)),
+                        ecosystem: (*ecosystem).to_string(),
+                    }
+                }
+                _ => HostBinaryInfo {
+                    name: (*bin).to_string(),
+                    installed: false,
+                    version: None,
+                    ecosystem: (*ecosystem).to_string(),
+                },
+            }
+        })
+        .collect()
+}
+
+/// Converts installed host binaries with detected versions into OSV-scannable [`Component`] entries.
+#[must_use]
+pub fn host_binaries_to_components(binaries: &[HostBinaryInfo]) -> Vec<Component> {
+    binaries
+        .iter()
+        .filter_map(|b| {
+            let version = b.version.as_ref()?;
+            let osv_name = match b.name.as_str() {
+                "restic" => "github.com/restic/restic",
+                "rclone" => "github.com/rclone/rclone",
+                "tailscale" => "tailscale.com",
+                "ollama" => "github.com/ollama/ollama",
+                other => other,
+            };
+            Some(Component {
+                ecosystem: b.ecosystem.clone(),
+                name: osv_name.to_string(),
+                version: version.clone(),
+                source: format!("host-binary:{}", b.name),
+            })
+        })
+        .collect()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -447,6 +546,33 @@ version = "0.1.0"
                 .iter()
                 .any(|c| c.name == "@types/react" && c.version == "19.0.1")
         );
+    }
+
+    #[test]
+    fn extracts_host_binary_versions_and_maps_osv_components() {
+        assert_eq!(
+            extract_version_token("restic 0.17.3 compiled with go1.23.4 on linux/amd64"),
+            Some("0.17.3".into())
+        );
+        assert_eq!(
+            extract_version_token("rclone v1.68.2\n- os/version: ubuntu 24.04"),
+            Some("1.68.2".into())
+        );
+        assert_eq!(
+            extract_version_token("ffmpeg version 6.1.1-3ubuntu5 Copyright (c) 2000-2023"),
+            Some("6.1.1-3ubuntu5".into())
+        );
+
+        let bins = vec![HostBinaryInfo {
+            name: "rclone".into(),
+            installed: true,
+            version: Some("1.68.2".into()),
+            ecosystem: "Go".into(),
+        }];
+        let comps = host_binaries_to_components(&bins);
+        assert_eq!(comps.len(), 1);
+        assert_eq!(comps[0].name, "github.com/rclone/rclone");
+        assert_eq!(comps[0].version, "1.68.2");
     }
 
     #[test]

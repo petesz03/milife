@@ -90,6 +90,13 @@ export interface ScanReport {
   }[];
 }
 
+export interface HostBinaryInfo {
+  name: string;
+  installed: boolean;
+  version: string | null;
+  ecosystem: string;
+}
+
 export interface SecurityStatus {
   server_side_encryption: string;
   pq_key_encapsulation: string;
@@ -102,6 +109,7 @@ export interface SecurityStatus {
   public_key_fingerprint_blake3: string;
   latest_vuln_scan: ScanReport | null;
   provider_security_findings: EndpointSecurityFinding[];
+  host_binaries: HostBinaryInfo[];
 }
 
 export interface DeviceSummary {
@@ -393,4 +401,44 @@ export interface EmailStatusResponse {
   last_history_id: string | null;
   last_synced_at: string | null;
   cached_messages: number;
+}
+
+export type BackupTargetKind = "local_encrypted_snapshot" | "restic_local" | "restic_rclone";
+
+export interface BackupConfigView {
+  target_kind: BackupTargetKind;
+  repository_target: string;
+  rclone_remote: string | null;
+  schedule_cron: string;
+  retention_keep_daily: number;
+  retention_keep_weekly: number;
+  has_repository_password: boolean;
+  updated_at: string;
+}
+
+export interface BackupRunView {
+  run_id: string;
+  run_kind: string;
+  target_kind: BackupTargetKind;
+  snapshot_path: string;
+  status: string;
+  sqlite_bytes: number;
+  blob_count: number;
+  blob_bytes: number;
+  manifest_blake3: string;
+  records_verified: number;
+  detail: string;
+  started_at: string;
+  finished_at: string;
+}
+
+export interface BackupStatusResponse {
+  configured: boolean;
+  config: BackupConfigView | null;
+  recent_runs: BackupRunView[];
+}
+
+export interface BackupActionResponse {
+  run: BackupRunView;
+  integrity_check: string | null;
 }

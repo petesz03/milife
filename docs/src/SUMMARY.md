@@ -8,6 +8,7 @@
 - [Tailscale & Device Authentication](user-guide/tailscale-and-auth.md)
 - [LLM Providers (Local, OpenAI-Compatible & OpenRouter)](user-guide/llm-providers.md)
 - [Privacy, Feature Toggles & Permissions](user-guide/privacy-and-permissions.md)
+- [Encrypted Backups & Restore Drills](user-guide/backups-and-recovery.md)
 
 # Developer Guide
 
