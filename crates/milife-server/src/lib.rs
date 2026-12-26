@@ -7,6 +7,7 @@ pub mod mcp;
 pub mod modules;
 pub mod records;
 pub mod search;
+pub mod storage;
 pub mod voice;
 
 use axum::{
@@ -45,6 +46,7 @@ use crate::auth::{AuthenticatedDevice, auth_middleware};
 const INIT_SQL: &str = include_str!("../migrations/0001_init.sql");
 const PHASE1_SQL: &str = include_str!("../migrations/0002_phase1_auth_providers.sql");
 const PHASE3_SQL: &str = include_str!("../migrations/0003_phase3_chat_rag_voice.sql");
+const PHASE4_SQL: &str = include_str!("../migrations/0004_phase4_files_media.sql");
 
 /// Authentication policy for `milife-server`.
 #[derive(Debug, Clone, Default)]
@@ -70,6 +72,8 @@ pub struct ServerInitOptions {
     pub auth_config: AuthConfig,
     pub vault_keyfile_path: Option<PathBuf>,
     pub vault_passphrase: Option<String>,
+    pub blob_root: Option<PathBuf>,
+    pub preview_cache_quota_bytes: Option<u64>,
 }
 
 /// Shared server application state.
@@ -84,6 +88,8 @@ pub struct AppState {
     pub auth_config: Arc<AuthConfig>,
     /// Single-slot heavy-compute queue protecting the 4-core / 8 GB RAM host from OOM.
     pub compute_semaphore: Arc<Semaphore>,
+    pub blob_root: PathBuf,
+    pub preview_cache_quota_bytes: u64,
 }
 
 impl AppState {
@@ -97,6 +103,8 @@ impl AppState {
             },
             vault_keyfile_path: None,
             vault_passphrase: None,
+            blob_root: None,
+            preview_cache_quota_bytes: None,
         })
         .await
     }
@@ -119,7 +127,7 @@ impl AppState {
             .execute(&db)
             .await?;
 
-        for migration in [INIT_SQL, PHASE1_SQL, PHASE3_SQL] {
+        for migration in [INIT_SQL, PHASE1_SQL, PHASE3_SQL, PHASE4_SQL] {
             for stmt in migration.split(';') {
                 let trimmed = stmt.trim();
                 if !trimmed.is_empty() {
@@ -153,6 +161,13 @@ impl AppState {
                 ),
             };
 
+        let blob_root = options
+            .blob_root
+            .unwrap_or_else(|| PathBuf::from("data/storage"));
+        let preview_cache_quota_bytes = options
+            .preview_cache_quota_bytes
+            .unwrap_or(15 * 1024 * 1024 * 1024); // 15 GiB default LRU cache cap for 200 GB SSD
+
         Ok(Self {
             db,
             features: Arc::new(RwLock::new(features)),
@@ -162,6 +177,8 @@ impl AppState {
             vault_mode,
             auth_config: Arc::new(options.auth_config),
             compute_semaphore: Arc::new(Semaphore::new(1)),
+            blob_root,
+            preview_cache_quota_bytes,
         })
     }
 }
@@ -216,6 +233,7 @@ pub fn build_router(state: AppState) -> Router {
         .merge(search::router())
         .merge(chat::router())
         .merge(mcp::router())
+        .merge(storage::router())
         .merge(voice::router())
         .layer(middleware::from_fn_with_state(
             state.clone(),
@@ -1345,6 +1363,8 @@ mod tests {
             },
             vault_keyfile_path: None,
             vault_passphrase: None,
+            blob_root: None,
+            preview_cache_quota_bytes: None,
         })
         .await
         .expect("init strict auth state");

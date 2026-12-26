@@ -39,6 +39,10 @@ async fn main() -> anyhow::Result<()> {
         .ok()
         .filter(|s| !s.is_empty());
 
+    let blob_root = Some(PathBuf::from(
+        std::env::var("MILIFE_BLOB_ROOT").unwrap_or_else(|_| "data/storage".into()),
+    ));
+
     let state = AppState::initialize_with_options(ServerInitOptions {
         database_url,
         auth_config: AuthConfig {
@@ -47,6 +51,8 @@ async fn main() -> anyhow::Result<()> {
         },
         vault_keyfile_path,
         vault_passphrase,
+        blob_root,
+        preview_cache_quota_bytes: None,
     })
     .await?;
 

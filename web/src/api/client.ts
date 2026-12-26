@@ -8,9 +8,11 @@ import type {
   DiaryEventKind,
   DiaryRecord,
   FeaturesResponse,
+  FileItemData,
   HabitLogKind,
   HabitMode,
   HabitRecord,
+  MediaItemData,
   ModuleId,
   NoteData,
   PermissionLevel,
@@ -20,6 +22,7 @@ import type {
   SecurityStatus,
   SendMessageResponse,
   SessionPolicy,
+  StorageStatsResponse,
   StoredRecord,
   SyncBatch,
   TaskData,
@@ -324,4 +327,33 @@ export const hubApi = {
     }),
   deleteVoiceMemo: (id: string) =>
     requestJson<void>(`/api/v1/voice-memos/${encodeURIComponent(id)}`, { method: "DELETE" }),
+
+  // Phase 4: Files, Photos/Videos & Storage Stats
+  listFiles: () => requestJson<StoredRecord<FileItemData>[]>("/api/v1/files"),
+  uploadFile: (payload: {
+    filename: string;
+    folder: string;
+    mime_type: string;
+    content_b64: string;
+  }) =>
+    requestJson<Record<string, unknown>>("/api/v1/files", {
+      method: "POST",
+      body: JSON.stringify(payload),
+    }),
+  deleteFile: (id: string) =>
+    requestJson<void>(`/api/v1/files/${encodeURIComponent(id)}`, { method: "DELETE" }),
+  listMedia: () => requestJson<StoredRecord<MediaItemData>[]>("/api/v1/media"),
+  uploadMedia: (payload: {
+    filename: string;
+    media_kind: "photo" | "video";
+    mime_type: string;
+    content_b64: string;
+  }) =>
+    requestJson<Record<string, unknown>>("/api/v1/media", {
+      method: "POST",
+      body: JSON.stringify(payload),
+    }),
+  deleteMedia: (id: string) =>
+    requestJson<void>(`/api/v1/media/${encodeURIComponent(id)}`, { method: "DELETE" }),
+  getStorageStats: () => requestJson<StorageStatsResponse>("/api/v1/storage/stats"),
 };
