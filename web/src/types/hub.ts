@@ -371,3 +371,26 @@ export interface StorageStatsResponse {
   ssd_budget_bytes: number;
   usage_warning: string | null;
 }
+
+export interface EmailMessageData {
+  gmail_message_id: string;
+  thread_id: string;
+  history_id: string;
+  from: string;
+  to: string[];
+  subject: string;
+  body_markdown: string;
+  received_at: string;
+  labels: string[];
+  is_draft: boolean;
+  untrusted_external: boolean;
+}
+
+export interface EmailStatusResponse {
+  connected: boolean;
+  email_address: string | null;
+  has_encrypted_tokens: boolean;
+  last_history_id: string | null;
+  last_synced_at: string | null;
+  cached_messages: number;
+}

@@ -222,6 +222,7 @@ async fn resolve_searchable_modules(
 fn extract_searchable_text(val: &Value) -> (String, String) {
     let title = val
         .get("title")
+        .or_else(|| val.get("subject"))
         .or_else(|| val.get("name"))
         .and_then(Value::as_str)
         .unwrap_or("Untitled")

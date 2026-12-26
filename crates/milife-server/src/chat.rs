@@ -712,6 +712,16 @@ async fn run_registered_tool(
                 .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
             Ok((serde_json::to_value(resp).unwrap_or(Value::Null), true))
         }
+        "gmail.search_messages" => {
+            let query = args
+                .get("query")
+                .and_then(Value::as_str)
+                .unwrap_or_default();
+            let resp = search_enabled_records(state, query, Some(ModuleId::EmailGmail), 10)
+                .await
+                .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+            Ok((serde_json::to_value(resp).unwrap_or(Value::Null), true))
+        }
         "calendar.list_events" => {
             let events = list_active_records::<CalendarEventData>(
                 state,

@@ -7,6 +7,8 @@ import type {
   DeviceSummary,
   DiaryEventKind,
   DiaryRecord,
+  EmailMessageData,
+  EmailStatusResponse,
   FeaturesResponse,
   FileItemData,
   HabitLogKind,
@@ -356,4 +358,22 @@ export const hubApi = {
   deleteMedia: (id: string) =>
     requestJson<void>(`/api/v1/media/${encodeURIComponent(id)}`, { method: "DELETE" }),
   getStorageStats: () => requestJson<StorageStatsResponse>("/api/v1/storage/stats"),
+
+  // Phase 5: Gmail OAuth2 & Encrypted Inbox
+  getEmailStatus: () => requestJson<EmailStatusResponse>("/api/v1/email/status"),
+  startGmailOAuth: (payload: {
+    email_address: string;
+    client_id: string;
+    redirect_uri: string;
+  }) =>
+    requestJson<{ authorization_url: string; state: string }>("/api/v1/email/oauth/start", {
+      method: "POST",
+      body: JSON.stringify(payload),
+    }),
+  listEmailMessages: () => requestJson<StoredRecord<EmailMessageData>[]>("/api/v1/email/messages"),
+  createEmailDraft: (payload: { to: string[]; subject: string; body_markdown: string }) =>
+    requestJson<Record<string, unknown>>("/api/v1/email/drafts", {
+      method: "POST",
+      body: JSON.stringify(payload),
+    }),
 };
