@@ -1,5 +1,6 @@
 import { useEffect, useState } from "react";
 import { hubApi } from "./api/client";
+import { BackupsPanel } from "./components/BackupsPanel";
 import { CalendarPanel } from "./components/CalendarPanel";
 import { ChatPanel } from "./components/ChatPanel";
 import { ClipperPanel } from "./components/ClipperPanel";
@@ -33,6 +34,7 @@ type TabId =
   | "voice_memos"
   | "files_media"
   | "email_gmail"
+  | "backups"
   | "trash"
   | "settings";
 
@@ -46,6 +48,7 @@ const TABS: { id: TabId; label: string; module?: ModuleId }[] = [
   { id: "voice_memos", label: "Voice Memos", module: "voice_memos" },
   { id: "files_media", label: "Files & Photos", module: "files" },
   { id: "email_gmail", label: "Email (Gmail)", module: "email_gmail" },
+  { id: "backups", label: "Backups", module: "backups" },
   { id: "trash", label: "Trash" },
   { id: "settings", label: "Settings & Security" },
 ];
@@ -261,6 +264,7 @@ export function App() {
         {activeTab === "voice_memos" && <VoicePanel onError={setError} />}
         {activeTab === "files_media" && <FilesMediaPanel onError={setError} />}
         {activeTab === "email_gmail" && <EmailPanel onError={setError} />}
+        {activeTab === "backups" && <BackupsPanel onError={setError} />}
         {activeTab === "trash" && <TrashPanel onError={setError} />}
 
         {activeTab === "settings" && (
@@ -454,6 +458,22 @@ export function App() {
                       <code>{security.public_key_fingerprint_blake3.slice(0, 32)}…</code>
                     </dd>
                   </dl>
+
+                  {security.host_binaries.length > 0 && (
+                    <div>
+                      <h3>Monitored Host Binaries (CVE Inventory)</h3>
+                      <ul className="tool-list">
+                        {security.host_binaries.map((bin) => (
+                          <li key={bin.name}>
+                            <code>{bin.name}</code>{" "}
+                            <span className="tag">
+                              {bin.installed ? (bin.version ?? "installed") : "not installed"}
+                            </span>
+                          </li>
+                        ))}
+                      </ul>
+                    </div>
+                  )}
 
                   {security.provider_security_findings.length > 0 && (
                     <div>
