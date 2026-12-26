@@ -1,5 +1,11 @@
 import { useEffect, useState } from "react";
 import { hubApi } from "./api/client";
+import { CalendarPanel } from "./components/CalendarPanel";
+import { ClipperPanel } from "./components/ClipperPanel";
+import { DiaryPanel } from "./components/DiaryPanel";
+import { NotesPanel } from "./components/NotesPanel";
+import { TasksHabitsPanel } from "./components/TasksHabitsPanel";
+import { TrashPanel } from "./components/TrashPanel";
 import { offlineSyncStore } from "./sync/offlineStore";
 import type {
   DeviceSummary,
@@ -12,6 +18,18 @@ import type {
   SessionPolicy,
   ToolDefinition,
 } from "./types/hub";
+
+type TabId = "notes" | "diary" | "calendar" | "tasks_habits" | "web_clipper" | "trash" | "settings";
+
+const TABS: { id: TabId; label: string; module?: ModuleId }[] = [
+  { id: "notes", label: "Notes", module: "notes" },
+  { id: "diary", label: "Diary & Events", module: "diary" },
+  { id: "calendar", label: "Calendar", module: "calendar" },
+  { id: "tasks_habits", label: "Tasks & Habits", module: "tasks_habits" },
+  { id: "web_clipper", label: "Web Clipper", module: "web_clipper" },
+  { id: "trash", label: "Trash" },
+  { id: "settings", label: "Settings & Security" },
+];
 
 const PERMISSION_LEVELS: { value: PermissionLevel; label: string; desc: string }[] = [
   {
@@ -32,6 +50,7 @@ const PERMISSION_LEVELS: { value: PermissionLevel; label: string; desc: string }
 ];
 
 export function App() {
+  const [activeTab, setActiveTab] = useState<TabId>("notes");
   const [modules, setModules] = useState<FeatureFlagItem[]>([]);
   const [retentionNote, setRetentionNote] = useState("");
   const [policy, setPolicy] = useState<SessionPolicy | null>(null);
@@ -43,7 +62,6 @@ export function App() {
   const [cachedRecords, setCachedRecords] = useState(0);
   const [error, setError] = useState<string | null>(null);
 
-  // New provider form state
   const [provName, setProvName] = useState("");
   const [provKind, setProvKind] = useState<ProviderKind>("openrouter");
   const [provBaseUrl, setProvBaseUrl] = useState("https://openrouter.ai/api/v1");
@@ -80,6 +98,12 @@ export function App() {
   useEffect(() => {
     void refreshAll();
   }, []);
+
+  function isModuleEnabled(mod?: ModuleId): boolean {
+    if (!mod) return true;
+    const found = modules.find((m) => m.module === mod);
+    return found ? found.enabled : true;
+  }
 
   async function toggleModule(module: ModuleId, enabled: boolean) {
     try {
@@ -185,213 +209,254 @@ export function App() {
         </div>
       </header>
 
+      <nav className="tab-bar">
+        {TABS.map((tab) => {
+          const disabled = !isModuleEnabled(tab.module);
+          return (
+            <button
+              key={tab.id}
+              type="button"
+              className={activeTab === tab.id ? "tab active" : "tab"}
+              disabled={disabled}
+              onClick={() => {
+                setError(null);
+                setActiveTab(tab.id);
+              }}
+            >
+              {tab.label}
+              {disabled ? " (Off)" : ""}
+            </button>
+          );
+        })}
+      </nav>
+
       {error && <div className="banner-error">{error}</div>}
 
-      <main className="grid">
-        <section className="card">
-          <h2>Feature Modules &amp; LLM Isolation</h2>
-          <p className="muted">{retentionNote || "Toggle modules on/off without losing stored data."}</p>
-          <ul className="list">
-            {modules.map((item) => (
-              <li key={item.module} className="row">
-                <div>
-                  <strong>{item.display_name}</strong>
-                  <div className="meta">
-                    {item.enabled ? "Active · Visible to LLM/RAG" : "Disabled · Artifacts preserved, LLM blocked"}
-                  </div>
-                </div>
-                <label className="toggle">
-                  <input
-                    type="checkbox"
-                    checked={item.enabled}
-                    onChange={(e) => void toggleModule(item.module, e.target.checked)}
-                  />
-                  <span>{item.enabled ? "On" : "Off"}</span>
-                </label>
-              </li>
-            ))}
-          </ul>
-        </section>
+      <main>
+        {activeTab === "notes" && <NotesPanel onError={setError} />}
+        {activeTab === "diary" && <DiaryPanel onError={setError} />}
+        {activeTab === "calendar" && <CalendarPanel onError={setError} />}
+        {activeTab === "tasks_habits" && <TasksHabitsPanel onError={setError} />}
+        {activeTab === "web_clipper" && <ClipperPanel onError={setError} />}
+        {activeTab === "trash" && <TrashPanel onError={setError} />}
 
-        <section className="card">
-          <h2>Unified LLM Session Controls</h2>
-          {policy ? (
-            <div className="stack">
-              <label className="confirm-all-box">
-                <input
-                  type="checkbox"
-                  checked={policy.require_confirmation_for_all_tools}
-                  onChange={(e) =>
-                    void updatePolicy({ require_confirmation_for_all_tools: e.target.checked })
-                  }
-                />
-                <span>
-                  <strong>Require confirmation for every LLM tool call</strong>
-                  <small>Even read-only queries pause for explicit approval.</small>
-                </span>
-              </label>
-
-              <div className="slider-group">
-                {PERMISSION_LEVELS.map((lvl) => (
-                  <button
-                    key={lvl.value}
-                    type="button"
-                    className={policy.permission_level === lvl.value ? "pill active" : "pill"}
-                    onClick={() => void updatePolicy({ permission_level: lvl.value })}
-                  >
-                    <strong>{lvl.label}</strong>
-                    <span>{lvl.desc}</span>
-                  </button>
-                ))}
-              </div>
-
-              <div className="meta">
-                Session Taint Status:{" "}
-                <strong>{policy.tainted ? "TAINTED (untrusted external input)" : "Clean"}</strong> ·
-                Bulk Confirm Threshold: <strong>{policy.bulk_threshold} items</strong>
-              </div>
-
-              <h3>Currently Visible LLM Tools ({tools.length})</h3>
-              <ul className="tool-list">
-                {tools.map((t) => (
-                  <li key={t.name}>
-                    <code>{t.name}</code> <span className="tag">{t.risk_tier}</span>
+        {activeTab === "settings" && (
+          <div className="grid">
+            <section className="card">
+              <h2>Feature Modules &amp; LLM Isolation</h2>
+              <p className="muted">
+                {retentionNote || "Toggle modules on/off without losing stored data."}
+              </p>
+              <ul className="list">
+                {modules.map((item) => (
+                  <li key={item.module} className="row">
+                    <div>
+                      <strong>{item.display_name}</strong>
+                      <div className="meta">
+                        {item.enabled
+                          ? "Active · Visible to LLM/RAG"
+                          : "Disabled · Artifacts preserved, LLM blocked"}
+                      </div>
+                    </div>
+                    <label className="toggle">
+                      <input
+                        type="checkbox"
+                        checked={item.enabled}
+                        onChange={(e) => void toggleModule(item.module, e.target.checked)}
+                      />
+                      <span>{item.enabled ? "On" : "Off"}</span>
+                    </label>
                   </li>
                 ))}
               </ul>
-            </div>
-          ) : (
-            <p className="muted">Connect to milife-server to manage LLM session permissions.</p>
-          )}
-        </section>
+            </section>
 
-        <section className="card full">
-          <h2>LLM Providers (Local, OpenAI-Compatible &amp; OpenRouter)</h2>
-          <p className="muted">
-            API keys are sealed server-side with ML-KEM-1024 + X25519 + XChaCha20-Poly1305 and audited daily for TLS/SSRF posture.
-          </p>
-          <form className="provider-form" onSubmit={(e) => void handleAddProvider(e)}>
-            <input
-              type="text"
-              placeholder="Provider label (e.g. openrouter-main)"
-              value={provName}
-              onChange={(e) => setProvName(e.target.value)}
-              required
-            />
-            <select
-              value={provKind}
-              onChange={(e) => handleKindChange(e.target.value as ProviderKind)}
-            >
-              <option value="local_ollama">Local Ollama / llama.cpp</option>
-              <option value="openai_compatible">OpenAI-Compatible Endpoint</option>
-              <option value="openrouter">OpenRouter</option>
-            </select>
-            <input
-              type="url"
-              placeholder="Base URL"
-              value={provBaseUrl}
-              onChange={(e) => setProvBaseUrl(e.target.value)}
-              required
-            />
-            <input
-              type="text"
-              placeholder="Default model"
-              value={provModel}
-              onChange={(e) => setProvModel(e.target.value)}
-              required
-            />
-            <input
-              type="password"
-              placeholder="API Key (optional for localhost; sealed at rest)"
-              value={provApiKey}
-              onChange={(e) => setProvApiKey(e.target.value)}
-            />
-            <label className="toggle">
-              <input
-                type="checkbox"
-                checked={provAllowEgress}
-                onChange={(e) => setProvAllowEgress(e.target.checked)}
-              />
-              <span>Allow external egress</span>
-            </label>
-            <button type="submit">Add Provider</button>
-          </form>
+            <section className="card">
+              <h2>Unified LLM Session Controls</h2>
+              {policy ? (
+                <div className="stack">
+                  <label className="confirm-all-box">
+                    <input
+                      type="checkbox"
+                      checked={policy.require_confirmation_for_all_tools}
+                      onChange={(e) =>
+                        void updatePolicy({ require_confirmation_for_all_tools: e.target.checked })
+                      }
+                    />
+                    <span>
+                      <strong>Require confirmation for every LLM tool call</strong>
+                      <small>Even read-only queries pause for explicit approval.</small>
+                    </span>
+                  </label>
 
-          <ul className="list">
-            {providers.map((p) => (
-              <li key={p.id} className="row">
-                <div>
-                  <strong>{p.name}</strong> <span className="tag">{p.kind}</span>{" "}
-                  <span className="tag">{p.locality}</span>
-                  <div className="meta">
-                    <code>{p.base_url}</code> · model: <code>{p.default_model}</code> · key:{" "}
-                    {p.has_api_key ? p.api_key_masked : "none"}
+                  <div className="slider-group">
+                    {PERMISSION_LEVELS.map((lvl) => (
+                      <button
+                        key={lvl.value}
+                        type="button"
+                        className={policy.permission_level === lvl.value ? "pill active" : "pill"}
+                        onClick={() => void updatePolicy({ permission_level: lvl.value })}
+                      >
+                        <strong>{lvl.label}</strong>
+                        <span>{lvl.desc}</span>
+                      </button>
+                    ))}
                   </div>
-                </div>
-                <button
-                  type="button"
-                  className="btn-danger"
-                  onClick={() => void handleDeleteProvider(p.id)}
-                >
-                  Remove
-                </button>
-              </li>
-            ))}
-          </ul>
-        </section>
 
-        <section className="card full">
-          <div className="card-header-row">
-            <h2>Security, Devices &amp; Daily Vulnerability Monitor</h2>
-            <button type="button" onClick={() => void handleRunScan()}>
-              Run Security Scan
-            </button>
-          </div>
-          {security ? (
-            <div className="stack">
-              <dl className="kv">
-                <dt>At-Rest Encryption</dt>
-                <dd>{security.pq_key_encapsulation}</dd>
-                <dt>Vault Persistence</dt>
-                <dd>{security.vault_mode}</dd>
-                <dt>Device Auth</dt>
-                <dd>
-                  {security.strict_device_auth ? "Strict Bearer + Tailscale" : "Dev Mode"} (
-                  {security.active_devices} active / {devices.length} total devices)
-                </dd>
-                <dt>Last Dependency Scan</dt>
-                <dd>
-                  {security.latest_vuln_scan
-                    ? `${security.latest_vuln_scan.components_checked} components · ${security.latest_vuln_scan.findings.length} advisories (${new Date(security.latest_vuln_scan.scanned_at).toLocaleString()})`
-                    : "Not run yet"}
-                </dd>
-                <dt>Vault Fingerprint (BLAKE3)</dt>
-                <dd>
-                  <code>{security.public_key_fingerprint_blake3.slice(0, 32)}…</code>
-                </dd>
-              </dl>
+                  <div className="meta">
+                    Session Taint Status:{" "}
+                    <strong>
+                      {policy.tainted ? "TAINTED (untrusted external input)" : "Clean"}
+                    </strong>{" "}
+                    · Bulk Confirm Threshold: <strong>{policy.bulk_threshold} items</strong>
+                  </div>
 
-              {security.provider_security_findings.length > 0 && (
-                <div>
-                  <h3>LLM Endpoint Security Audits</h3>
-                  <ul className="list">
-                    {security.provider_security_findings.map((f, idx) => (
-                      <li key={`${f.check_id}-${idx}`} className="row">
-                        <div>
-                          <span className={`tag sev-${f.severity}`}>{f.severity.toUpperCase()}</span>{" "}
-                          <strong>{f.check_id}</strong> ({f.provider_name}): {f.message}
-                          <div className="meta">{f.remediation}</div>
-                        </div>
+                  <h3>Currently Visible LLM Tools ({tools.length})</h3>
+                  <ul className="tool-list">
+                    {tools.map((t) => (
+                      <li key={t.name}>
+                        <code>{t.name}</code> <span className="tag">{t.risk_tier}</span>
                       </li>
                     ))}
                   </ul>
                 </div>
+              ) : (
+                <p className="muted">Connect to milife-server to manage LLM session permissions.</p>
               )}
-            </div>
-          ) : (
-            <p className="muted">Waiting for server security telemetry…</p>
-          )}
-        </section>
+            </section>
+
+            <section className="card full">
+              <h2>LLM Providers (Local, OpenAI-Compatible &amp; OpenRouter)</h2>
+              <p className="muted">
+                API keys are sealed server-side with ML-KEM-1024 + X25519 + XChaCha20-Poly1305 and
+                audited daily for TLS/SSRF posture.
+              </p>
+              <form className="provider-form" onSubmit={(e) => void handleAddProvider(e)}>
+                <input
+                  type="text"
+                  placeholder="Provider label (e.g. openrouter-main)"
+                  value={provName}
+                  onChange={(e) => setProvName(e.target.value)}
+                  required
+                />
+                <select
+                  value={provKind}
+                  onChange={(e) => handleKindChange(e.target.value as ProviderKind)}
+                >
+                  <option value="local_ollama">Local Ollama / llama.cpp</option>
+                  <option value="openai_compatible">OpenAI-Compatible Endpoint</option>
+                  <option value="openrouter">OpenRouter</option>
+                </select>
+                <input
+                  type="url"
+                  placeholder="Base URL"
+                  value={provBaseUrl}
+                  onChange={(e) => setProvBaseUrl(e.target.value)}
+                  required
+                />
+                <input
+                  type="text"
+                  placeholder="Default model"
+                  value={provModel}
+                  onChange={(e) => setProvModel(e.target.value)}
+                  required
+                />
+                <input
+                  type="password"
+                  placeholder="API Key (optional for localhost; sealed at rest)"
+                  value={provApiKey}
+                  onChange={(e) => setProvApiKey(e.target.value)}
+                />
+                <label className="toggle">
+                  <input
+                    type="checkbox"
+                    checked={provAllowEgress}
+                    onChange={(e) => setProvAllowEgress(e.target.checked)}
+                  />
+                  <span>Allow external egress</span>
+                </label>
+                <button type="submit">Add Provider</button>
+              </form>
+
+              <ul className="list">
+                {providers.map((p) => (
+                  <li key={p.id} className="row">
+                    <div>
+                      <strong>{p.name}</strong> <span className="tag">{p.kind}</span>{" "}
+                      <span className="tag">{p.locality}</span>
+                      <div className="meta">
+                        <code>{p.base_url}</code> · model: <code>{p.default_model}</code> · key:{" "}
+                        {p.has_api_key ? p.api_key_masked : "none"}
+                      </div>
+                    </div>
+                    <button
+                      type="button"
+                      className="btn-danger"
+                      onClick={() => void handleDeleteProvider(p.id)}
+                    >
+                      Remove
+                    </button>
+                  </li>
+                ))}
+              </ul>
+            </section>
+
+            <section className="card full">
+              <div className="card-header-row">
+                <h2>Security, Devices &amp; Daily Vulnerability Monitor</h2>
+                <button type="button" onClick={() => void handleRunScan()}>
+                  Run Security Scan
+                </button>
+              </div>
+              {security ? (
+                <div className="stack">
+                  <dl className="kv">
+                    <dt>At-Rest Encryption</dt>
+                    <dd>{security.pq_key_encapsulation}</dd>
+                    <dt>Vault Persistence</dt>
+                    <dd>{security.vault_mode}</dd>
+                    <dt>Device Auth</dt>
+                    <dd>
+                      {security.strict_device_auth ? "Strict Bearer + Tailscale" : "Dev Mode"} (
+                      {security.active_devices} active / {devices.length} total devices)
+                    </dd>
+                    <dt>Last Dependency Scan</dt>
+                    <dd>
+                      {security.latest_vuln_scan
+                        ? `${security.latest_vuln_scan.components_checked} components · ${security.latest_vuln_scan.findings.length} advisories (${new Date(security.latest_vuln_scan.scanned_at).toLocaleString()})`
+                        : "Not run yet"}
+                    </dd>
+                    <dt>Vault Fingerprint (BLAKE3)</dt>
+                    <dd>
+                      <code>{security.public_key_fingerprint_blake3.slice(0, 32)}…</code>
+                    </dd>
+                  </dl>
+
+                  {security.provider_security_findings.length > 0 && (
+                    <div>
+                      <h3>LLM Endpoint Security Audits</h3>
+                      <ul className="list">
+                        {security.provider_security_findings.map((f, idx) => (
+                          <li key={`${f.check_id}-${idx}`} className="row">
+                            <div>
+                              <span className={`tag sev-${f.severity}`}>
+                                {f.severity.toUpperCase()}
+                              </span>{" "}
+                              <strong>{f.check_id}</strong> ({f.provider_name}): {f.message}
+                              <div className="meta">{f.remediation}</div>
+                            </div>
+                          </li>
+                        ))}
+                      </ul>
+                    </div>
+                  )}
+                </div>
+              ) : (
+                <p className="muted">Waiting for server security telemetry…</p>
+              )}
+            </section>
+          </div>
+        )}
       </main>
     </div>
   );

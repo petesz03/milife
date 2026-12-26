@@ -1,6 +1,9 @@
 //! `MiLife` HTTP API server (Axum + `SQLite` WAL + Hybrid PQ crypto + LLM policy gateway).
 
 pub mod auth;
+pub mod clipper;
+pub mod modules;
+pub mod records;
 
 use axum::{
     Json, Router,
@@ -187,6 +190,21 @@ pub fn build_router(state: AppState) -> Router {
         .route("/api/v1/sync/push", post(sync_push_handler))
         .route("/api/v1/security/status", get(security_status_handler))
         .route("/api/v1/security/scan", post(run_security_scan_handler))
+        .route(
+            "/api/v1/records/{id}/versions",
+            get(records::list_versions_handler),
+        )
+        .route(
+            "/api/v1/records/{id}/rollback",
+            post(records::rollback_record_handler),
+        )
+        .route(
+            "/api/v1/records/{id}/restore",
+            post(records::restore_record_handler),
+        )
+        .route("/api/v1/trash", get(records::list_trash_handler))
+        .merge(modules::router())
+        .merge(clipper::router())
         .layer(middleware::from_fn_with_state(
             state.clone(),
             auth_middleware,
@@ -1187,7 +1205,7 @@ async fn run_provider_security_audit(
     Ok(audit_llm_providers(&targets))
 }
 
-fn parse_module_id(s: &str) -> Option<ModuleId> {
+pub(crate) fn parse_module_id(s: &str) -> Option<ModuleId> {
     ModuleId::all().iter().copied().find(|m| m.as_str() == s)
 }
 

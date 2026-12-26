@@ -1,14 +1,28 @@
 import type {
+  CalendarEventData,
   CreateProviderPayload,
   DeviceSummary,
+  DiaryEventKind,
+  DiaryRecord,
   FeaturesResponse,
+  HabitLogKind,
+  HabitMode,
+  HabitRecord,
   ModuleId,
+  NoteData,
   ProviderConfig,
   RegisterDeviceResponse,
   SecurityStatus,
   SessionPolicy,
+  StoredRecord,
   SyncBatch,
+  TaskData,
+  TaskPriority,
+  TaskStatus,
   ToolDefinition,
+  TrashItem,
+  VersionEntry,
+  WebClipData,
 } from "../types/hub";
 
 const TOKEN_STORAGE_KEY = "milife.device.bearer_token";
@@ -87,4 +101,138 @@ export const hubApi = {
     }),
   fetchSyncChanges: (since: number, limit = 100) =>
     requestJson<SyncBatch>(`/api/v1/sync/changes?since=${since}&limit=${limit}`),
+
+  // Phase 2: Notes
+  listNotes: () => requestJson<StoredRecord<NoteData>[]>("/api/v1/notes"),
+  createNote: (payload: {
+    title: string;
+    body_markdown: string;
+    folder?: string;
+    tags?: string[];
+    pinned?: boolean;
+  }) =>
+    requestJson<StoredRecord<NoteData>>("/api/v1/notes", {
+      method: "POST",
+      body: JSON.stringify(payload),
+    }),
+  updateNote: (
+    id: string,
+    payload: {
+      title: string;
+      body_markdown: string;
+      folder?: string | null;
+      tags?: string[];
+      pinned?: boolean;
+      expected_version?: number;
+    },
+  ) =>
+    requestJson<StoredRecord<NoteData>>(`/api/v1/notes/${encodeURIComponent(id)}`, {
+      method: "PATCH",
+      body: JSON.stringify(payload),
+    }),
+  deleteNote: (id: string) =>
+    requestJson<void>(`/api/v1/notes/${encodeURIComponent(id)}`, { method: "DELETE" }),
+
+  // Phase 2: Diary
+  listDiary: () => requestJson<DiaryRecord[]>("/api/v1/diary"),
+  createDiary: (payload: {
+    title: string;
+    body_markdown: string;
+    event_kind: DiaryEventKind;
+    mood?: string;
+    tags?: string[];
+  }) =>
+    requestJson<DiaryRecord>("/api/v1/diary", {
+      method: "POST",
+      body: JSON.stringify(payload),
+    }),
+  deleteDiary: (id: string) =>
+    requestJson<void>(`/api/v1/diary/${encodeURIComponent(id)}`, { method: "DELETE" }),
+
+  // Phase 2: Calendar
+  listCalendarEvents: () => requestJson<StoredRecord<CalendarEventData>[]>("/api/v1/calendar/events"),
+  createCalendarEvent: (payload: {
+    title: string;
+    description: string;
+    start_at: string;
+    end_at: string;
+    location?: string;
+    rrule?: string;
+  }) =>
+    requestJson<StoredRecord<CalendarEventData>>("/api/v1/calendar/events", {
+      method: "POST",
+      body: JSON.stringify(payload),
+    }),
+  deleteCalendarEvent: (id: string) =>
+    requestJson<void>(`/api/v1/calendar/events/${encodeURIComponent(id)}`, { method: "DELETE" }),
+
+  // Phase 2: Tasks & Habits
+  listTasks: () => requestJson<StoredRecord<TaskData>[]>("/api/v1/tasks"),
+  createTask: (payload: {
+    title: string;
+    notes?: string;
+    priority: TaskPriority;
+    status?: TaskStatus;
+  }) =>
+    requestJson<StoredRecord<TaskData>>("/api/v1/tasks", {
+      method: "POST",
+      body: JSON.stringify(payload),
+    }),
+  updateTask: (
+    id: string,
+    payload: { title: string; notes: string; status: TaskStatus; priority: TaskPriority },
+  ) =>
+    requestJson<StoredRecord<TaskData>>(`/api/v1/tasks/${encodeURIComponent(id)}`, {
+      method: "PATCH",
+      body: JSON.stringify(payload),
+    }),
+  deleteTask: (id: string) =>
+    requestJson<void>(`/api/v1/tasks/${encodeURIComponent(id)}`, { method: "DELETE" }),
+
+  listHabits: () => requestJson<HabitRecord[]>("/api/v1/habits"),
+  createHabit: (payload: {
+    name: string;
+    mode: HabitMode;
+    target_per_week?: number;
+    motivation?: string;
+  }) =>
+    requestJson<HabitRecord>("/api/v1/habits", {
+      method: "POST",
+      body: JSON.stringify(payload),
+    }),
+  logHabit: (id: string, payload: { kind: HabitLogKind; trigger?: string; reflection?: string }) =>
+    requestJson<HabitRecord>(`/api/v1/habits/${encodeURIComponent(id)}/logs`, {
+      method: "POST",
+      body: JSON.stringify(payload),
+    }),
+  deleteHabit: (id: string) =>
+    requestJson<void>(`/api/v1/habits/${encodeURIComponent(id)}`, { method: "DELETE" }),
+
+  // Phase 2: Web Clipper
+  listClips: () => requestJson<StoredRecord<WebClipData>[]>("/api/v1/clips"),
+  createClip: (payload: { url: string; title?: string; raw_html?: string; tags?: string[] }) =>
+    requestJson<StoredRecord<WebClipData>>("/api/v1/clips", {
+      method: "POST",
+      body: JSON.stringify(payload),
+    }),
+  deleteClip: (id: string) =>
+    requestJson<void>(`/api/v1/clips/${encodeURIComponent(id)}`, { method: "DELETE" }),
+
+  // Phase 2: Versions & Trash
+  listVersions: (recordId: string) =>
+    requestJson<VersionEntry[]>(`/api/v1/records/${encodeURIComponent(recordId)}/versions`),
+  rollbackRecord: (recordId: string, targetVersion: number) =>
+    requestJson<StoredRecord<Record<string, unknown>>>(
+      `/api/v1/records/${encodeURIComponent(recordId)}/rollback`,
+      {
+        method: "POST",
+        body: JSON.stringify({ target_version: targetVersion }),
+      },
+    ),
+  listTrash: () => requestJson<TrashItem[]>("/api/v1/trash"),
+  restoreRecord: (recordId: string) =>
+    requestJson<StoredRecord<Record<string, unknown>>>(
+      `/api/v1/records/${encodeURIComponent(recordId)}/restore`,
+      { method: "POST" },
+    ),
 };
