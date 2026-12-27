@@ -440,6 +440,16 @@ export function App() {
                   <dl className="kv">
                     <dt>At-Rest Encryption</dt>
                     <dd>{security.pq_key_encapsulation}</dd>
+                    <dt>In-Transit PQ Layer</dt>
+                    <dd>
+                      {security.pq_transport_suite} (
+                      {security.pq_transport_required ? "Enforced (426 on plaintext)" : "Optional"} ·{" "}
+                      {security.active_pq_sessions} active sessions)
+                    </dd>
+                    <dt>Server Identity Fingerprint (ML-DSA-65 + Ed25519)</dt>
+                    <dd>
+                      <code>{security.server_identity_fingerprint_blake3.slice(0, 32)}…</code>
+                    </dd>
                     <dt>Vault Persistence</dt>
                     <dd>{security.vault_mode}</dd>
                     <dt>Device Auth</dt>

@@ -11,6 +11,7 @@ crate-type = ["rlib", "cdylib", "staticlib"]
 workspace = true
 
 [dependencies]
+base64.workspace = true
 chrono.workspace = true
 milife-core.workspace = true
 milife-crypto.workspace = true

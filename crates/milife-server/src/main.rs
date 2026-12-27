@@ -28,6 +28,10 @@ async fn main() -> anyhow::Result<()> {
 
     let allow_insecure_dev_auth = std::env::var("MILIFE_ALLOW_INSECURE_DEV_AUTH")
         .is_ok_and(|v| v == "1" || v.eq_ignore_ascii_case("true"));
+    let require_pq_transport = std::env::var("MILIFE_REQUIRE_PQ_TRANSPORT")
+        .is_ok_and(|v| v == "1" || v.eq_ignore_ascii_case("true"));
+    let allow_direct_mcp = std::env::var("MILIFE_ALLOW_DIRECT_MCP")
+        .is_ok_and(|v| v == "1" || v.eq_ignore_ascii_case("true"));
     let allowed_tailscale_user = std::env::var("MILIFE_ALLOWED_TAILSCALE_USER")
         .ok()
         .filter(|s| !s.trim().is_empty());
@@ -48,6 +52,8 @@ async fn main() -> anyhow::Result<()> {
         auth_config: AuthConfig {
             allow_insecure_dev_auth,
             allowed_tailscale_user,
+            require_pq_transport,
+            allow_direct_mcp,
         },
         vault_keyfile_path,
         vault_passphrase,

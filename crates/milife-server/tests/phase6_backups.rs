@@ -142,6 +142,7 @@ async fn backups_seal_sqlite_and_blobs_verify_blake3_and_pass_restore_drill() {
         auth_config: AuthConfig {
             allow_insecure_dev_auth: true,
             allowed_tailscale_user: None,
+            ..AuthConfig::default()
         },
         vault_keyfile_path: None,
         vault_passphrase: None,

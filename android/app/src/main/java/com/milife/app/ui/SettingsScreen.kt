@@ -96,6 +96,11 @@ fun SettingsScreen(
             Text("Save Connection Settings")
         }
 
+        Text(
+            text = "Pinned Server Identity (ML-DSA-65 + Ed25519): ${vaultManager.getPinnedServerFingerprint()?.take(24) ?: "Will pin on first PQT handshake"}",
+            style = MaterialTheme.typography.bodySmall,
+        )
+
         Text("Feature Modules & Hard LLM Isolation", style = MaterialTheme.typography.titleMedium)
         Text(
             "Turning a module OFF preserves encrypted artifacts on the server while blocking all LLM/MCP/RAG access.",

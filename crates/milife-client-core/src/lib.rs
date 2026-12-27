@@ -316,6 +316,117 @@ impl DeltaSyncState {
     }
 }
 
+/// Pure-Rust client-side `MiLife PQT v1` session wrapper shared by Android (`UniFFI`/JNI)
+/// and `milife-mcp-bridge`.
+pub struct PqTransportSession {
+    cipher: milife_crypto::transport::PqSessionCipher,
+}
+
+impl PqTransportSession {
+    /// Verifies the server's `ML-DSA-65 + Ed25519` signed [`milife_crypto::transport::ServerHello`]
+    /// against an optional pinned `BLAKE3` fingerprint, performs `ML-KEM-1024 + X25519`
+    /// encapsulation, and returns `(ClientHandshakeInit, PqTransportSession)`.
+    pub fn initiate(
+        hello: &milife_crypto::transport::ServerHello,
+        expected_fingerprint: Option<&str>,
+    ) -> Result<(milife_crypto::transport::ClientHandshakeInit, Self), ClientCoreError> {
+        let now = chrono::Utc::now().timestamp();
+        let (init, cipher) =
+            milife_crypto::transport::client_initiate_handshake(hello, expected_fingerprint, now)?;
+        Ok((init, Self { cipher }))
+    }
+
+    /// Verifies `ServerHandshakeAck` in constant time and binds the server-assigned `session_id`.
+    pub fn complete(
+        &mut self,
+        ack: &milife_crypto::transport::ServerHandshakeAck,
+    ) -> Result<(), ClientCoreError> {
+        self.cipher.verify_and_bind_ack(ack)?;
+        Ok(())
+    }
+
+    #[must_use]
+    pub fn server_fingerprint(&self) -> &str {
+        &self.cipher.server_fingerprint_blake3
+    }
+
+    #[must_use]
+    pub fn session_id(&self) -> &str {
+        self.cipher.session_id()
+    }
+
+    #[must_use]
+    pub fn is_expired(&self) -> bool {
+        chrono::Utc::now().timestamp() >= self.cipher.expires_at_unix.saturating_sub(30)
+    }
+
+    /// Seals an inner HTTP request (hiding URI, query params, bearer token & body) into an
+    /// `EncryptedPqtFrame` for `POST /api/v1/pqt/call`.
+    pub fn seal_http_request(
+        &mut self,
+        method: &str,
+        uri: &str,
+        headers: Vec<(String, String)>,
+        body: &[u8],
+    ) -> Result<milife_crypto::transport::EncryptedPqtFrame, ClientCoreError> {
+        use base64::Engine as _;
+        let inner = milife_crypto::transport::InnerHttpRequest {
+            method: method.to_string(),
+            uri: uri.to_string(),
+            headers,
+            body_b64: base64::engine::general_purpose::STANDARD.encode(body),
+        };
+        let bytes = serde_json::to_vec(&inner)?;
+        Ok(self.cipher.seal_frame(
+            milife_crypto::transport::TrafficDirection::ClientToServer,
+            &bytes,
+        )?)
+    }
+
+    /// Opens and replay-checks an `EncryptedPqtFrame` returned by `POST /api/v1/pqt/call`.
+    pub fn open_http_response(
+        &mut self,
+        frame: &milife_crypto::transport::EncryptedPqtFrame,
+    ) -> Result<(milife_crypto::transport::InnerHttpResponse, Vec<u8>), ClientCoreError> {
+        use base64::Engine as _;
+        let plain = self.cipher.open_frame(
+            milife_crypto::transport::TrafficDirection::ServerToClient,
+            frame,
+        )?;
+        let inner: milife_crypto::transport::InnerHttpResponse = serde_json::from_slice(&plain)?;
+        let body = if inner.body_b64.is_empty() {
+            Vec::new()
+        } else {
+            base64::engine::general_purpose::STANDARD
+                .decode(&inner.body_b64)
+                .map_err(|e| CryptoError::MalformedMaterial(e.to_string()))?
+        };
+        Ok((inner, body))
+    }
+
+    /// Opens a single `64 KiB` streaming chunk from `POST /api/v1/pqt/stream`.
+    pub fn open_stream_chunk(
+        &self,
+        chunk: &milife_crypto::transport::PqtStreamChunk,
+    ) -> Result<Vec<u8>, ClientCoreError> {
+        Ok(self.cipher.open_stream_chunk(
+            milife_crypto::transport::TrafficDirection::ServerToClient,
+            chunk,
+        )?)
+    }
+
+    /// Opens the encrypted metadata first line of `POST /api/v1/pqt/stream`.
+    pub fn open_raw_server_frame(
+        &mut self,
+        frame: &milife_crypto::transport::EncryptedPqtFrame,
+    ) -> Result<Vec<u8>, ClientCoreError> {
+        Ok(self.cipher.open_frame(
+            milife_crypto::transport::TrafficDirection::ServerToClient,
+            frame,
+        )?)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

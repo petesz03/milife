@@ -14,11 +14,13 @@ WorkingDirectory=/var/lib/milife
 
 # Load MILIFE_VAULT_PASSPHRASE and optional overrides from a 0600 root-owned env file.
 EnvironmentFile=/etc/milife/milife.env
-Environment=MILIFE_BIND=127.0.0.1:8443
+Environment=MILIFE_BIND_ADDR=127.0.0.1:8443
 Environment=MILIFE_DATABASE_URL=sqlite:///var/lib/milife/milife.db?mode=rwc
 Environment=MILIFE_VAULT_KEYFILE=/var/lib/milife/vault.keyfile.json
 Environment=MILIFE_BLOB_ROOT=/var/lib/milife/storage
 Environment=MILIFE_PREVIEW_CACHE_QUOTA_BYTES=16106127360
+Environment=MILIFE_REQUIRE_PQ_TRANSPORT=true
+Environment=MILIFE_ALLOW_DIRECT_MCP=false
 Environment=RUST_LOG=info,milife_server=info
 
 ExecStart=/usr/local/bin/milife-server

@@ -50,6 +50,20 @@ class BiometricVaultManager(context: Context) {
     }
 
     /**
+     * Returns the pinned server `ML-DSA-65 + Ed25519` BLAKE3 identity fingerprint (TOFU),
+     * protecting against active MITM attacks during `MiLife PQT v1` handshakes.
+     */
+    fun getPinnedServerFingerprint(): String? = prefs.getString(KEY_SERVER_FINGERPRINT, null)
+
+    fun setPinnedServerFingerprint(fingerprintBlake3: String) {
+        prefs.edit().putString(KEY_SERVER_FINGERPRINT, fingerprintBlake3.trim()).apply()
+    }
+
+    fun clearPinnedServerFingerprint() {
+        prefs.edit().remove(KEY_SERVER_FINGERPRINT).apply()
+    }
+
+    /**
      * Returns or lazily generates a 256-bit device-local key used by `milife-client-core`
      * to encrypt offline cached records and the offline mutation outbox with XChaCha20-Poly1305.
      */
@@ -69,6 +83,7 @@ class BiometricVaultManager(context: Context) {
         private const val KEY_BEARER_TOKEN = "device_bearer_token"
         private const val KEY_SYNC_CURSOR = "delta_sync_cursor"
         private const val KEY_LOCAL_CACHE_KEY = "local_cache_key_256"
+        private const val KEY_SERVER_FINGERPRINT = "pqt_server_identity_fingerprint_blake3"
         private const val DEFAULT_HUB_URL = "https://milife-hub.tailnet.ts.net:8443"
 
         fun isAllowedTailscaleUrl(raw: String): Boolean {

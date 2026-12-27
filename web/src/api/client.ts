@@ -41,6 +41,8 @@ import type {
   WebClipData,
 } from "../types/hub";
 
+import { pqTransport } from "../crypto/pqTransport";
+
 const TOKEN_STORAGE_KEY = "milife.device.bearer_token";
 
 export const deviceTokenStore = {
@@ -62,7 +64,7 @@ async function requestJson<T>(url: string, init?: RequestInit): Promise<T> {
     ...(token ? { Authorization: `Bearer ${token}` } : {}),
   };
 
-  const resp = await fetch(url, {
+  const resp = await pqTransport.fetch(url, {
     ...init,
     headers: { ...headers, ...(init?.headers as Record<string, string> | undefined) },
   });
