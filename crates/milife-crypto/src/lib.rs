@@ -10,6 +10,8 @@
 //! - **Master Passphrase KDF:** `Argon2id` tuned for a 4-core / 8 GB RAM host.
 //! - **Memory Hygiene:** Secret keys are wrapped in `ZeroizeOnDrop` types.
 
+pub mod transport;
+
 use argon2::{Algorithm, Argon2, Params, Version};
 use base64::{
     Engine as _,
@@ -23,6 +25,7 @@ use fips203::ml_kem_1024;
 use fips203::traits::{Decaps, Encaps, KeyGen, SerDes};
 use rand_core::{OsRng, RngCore};
 use serde::{Deserialize, Serialize};
+#[cfg(not(target_arch = "wasm32"))]
 use std::path::Path;
 use thiserror::Error;
 use x25519_dalek::{PublicKey as X25519PublicKey, StaticSecret as X25519StaticSecret};
@@ -50,6 +53,14 @@ pub enum CryptoError {
     MalformedMaterial(String),
     #[error("vault keyfile I/O error: {0}")]
     Io(String),
+    #[error("hybrid post-quantum signature verification failed")]
+    SignatureInvalid,
+    #[error("server identity fingerprint mismatch: expected {expected}, got {actual}")]
+    UntrustedServerFingerprint { expected: String, actual: String },
+    #[error("replay attack or out-of-window sequence number detected: seq {0}")]
+    ReplayDetected(u64),
+    #[error("PQ transport session expired or exceeded message budget")]
+    SessionExpired,
 }
 
 /// Identifies the cipher suite stored inside an encrypted envelope.
@@ -423,6 +434,7 @@ impl HybridKeypair {
 
     /// Loads an existing sealed keyfile from `path`, or atomically generates and persists
     /// a new sealed keyfile with restricted permissions (`0600` on Unix).
+    #[cfg(not(target_arch = "wasm32"))]
     pub fn load_or_create_file(path: &Path, passphrase: &[u8]) -> Result<Self, CryptoError> {
         if path.exists() {
             let content =
@@ -473,13 +485,13 @@ fn combine_hybrid_shared_secrets(
     SecretKey256::from_bytes(derived)
 }
 
-fn random_xnonce() -> [u8; 24] {
+pub(crate) fn random_xnonce() -> [u8; 24] {
     let mut nonce = [0u8; 24];
     OsRng.fill_bytes(&mut nonce);
     nonce
 }
 
-fn decode_nonce(b64: &str) -> Result<[u8; 24], CryptoError> {
+pub(crate) fn decode_nonce(b64: &str) -> Result<[u8; 24], CryptoError> {
     let raw = B64
         .decode(b64)
         .map_err(|e| CryptoError::MalformedMaterial(e.to_string()))?;
@@ -487,7 +499,7 @@ fn decode_nonce(b64: &str) -> Result<[u8; 24], CryptoError> {
         .map_err(|_| CryptoError::MalformedMaterial("invalid XNonce length".into()))
 }
 
-fn aead_encrypt(
+pub(crate) fn aead_encrypt(
     key: &SecretKey256,
     nonce: &[u8; 24],
     plaintext: &[u8],
@@ -505,7 +517,7 @@ fn aead_encrypt(
         .map_err(|_| CryptoError::EncryptionFailed)
 }
 
-fn aead_decrypt(
+pub(crate) fn aead_decrypt(
     key: &SecretKey256,
     nonce: &[u8; 24],
     ciphertext: &[u8],

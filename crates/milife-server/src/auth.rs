@@ -10,7 +10,7 @@ use chrono::Utc;
 use milife_crypto::blake3_hex;
 use sqlx::Row;
 
-use crate::AppState;
+use crate::{AppState, pqt::PqtVerified};
 
 /// Authenticated caller metadata injected into request extensions.
 #[derive(Debug, Clone)]
@@ -20,7 +20,8 @@ pub struct AuthenticatedDevice {
     pub tailscale_user: Option<String>,
 }
 
-/// Enforces Tailscale login allowlist (when configured) and per-device bearer tokens.
+/// Enforces Tailscale login allowlist (when configured), Hybrid PQ transport (when required),
+/// and per-device bearer tokens.
 ///
 /// Bootstrap rule: when strict auth is enabled and zero active devices exist in SQLite,
 /// `POST /api/v1/devices` is permitted once so the owner can enroll their first device.
@@ -30,8 +31,19 @@ pub async fn auth_middleware(
     next: Next,
 ) -> Result<Response, (StatusCode, String)> {
     let path = req.uri().path();
-    if path == "/api/v1/health" {
+    if path == "/api/v1/health" || path.starts_with("/api/v1/pqt/") {
         return Ok(next.run(req).await);
+    }
+
+    // 0. Enforce Hybrid PQ application-layer transport when required in production.
+    if state.auth_config.require_pq_transport && req.extensions().get::<PqtVerified>().is_none() {
+        let direct_mcp_allowed = path == "/api/v1/mcp" && state.auth_config.allow_direct_mcp;
+        if !direct_mcp_allowed {
+            return Err((
+                StatusCode::UPGRADE_REQUIRED,
+                "Hybrid PQ transport required: establish a session via /api/v1/pqt/hello and tunnel calls through /api/v1/pqt/call (or use milife-mcp-bridge for external MCP clients)".into(),
+            ));
+        }
     }
 
     // 1. Optional Tailscale identity header check (when behind `tailscale serve`).

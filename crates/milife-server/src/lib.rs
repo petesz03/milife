@@ -7,6 +7,7 @@ pub mod clipper;
 pub mod gmail;
 pub mod mcp;
 pub mod modules;
+pub mod pqt;
 pub mod records;
 pub mod search;
 pub mod storage;
@@ -22,7 +23,9 @@ use axum::{
 };
 use chrono::Utc;
 use milife_core::{Actor, FeatureFlags, ModuleId, SyncBatch, SyncChange, SyncMeta};
-use milife_crypto::{CipherSuite, HybridKeypair, blake3_hex, generate_device_token};
+use milife_crypto::{
+    CipherSuite, HybridKeypair, blake3_hex, generate_device_token, transport::HybridIdentityKeypair,
+};
 use milife_llm::{
     PermissionLevel, PolicyDecision, PolicyEngine, SessionPolicy, ToolDefinition, ToolRegistry,
     providers::{
@@ -60,6 +63,10 @@ pub struct AuthConfig {
     pub allow_insecure_dev_auth: bool,
     /// Optional Tailscale login email checked against the `Tailscale-User-Login` header.
     pub allowed_tailscale_user: Option<String>,
+    /// When `true`, rejects non-PQT API calls with `426 Upgrade Required` (except `/api/v1/health` and `/api/v1/pqt/*`).
+    pub require_pq_transport: bool,
+    /// Optional escape hatch allowing direct HTTPS `/api/v1/mcp` calls without `milife-mcp-bridge`.
+    pub allow_direct_mcp: bool,
 }
 
 /// How the server's Hybrid PQ vault keypair is backed.
@@ -95,6 +102,8 @@ pub struct AppState {
     pub compute_semaphore: Arc<Semaphore>,
     pub blob_root: PathBuf,
     pub preview_cache_quota_bytes: u64,
+    /// Application-layer Hybrid PQ Transport (`ML-KEM-1024 + X25519` + `ML-DSA-65 + Ed25519`) state.
+    pub pqt: Arc<pqt::PqtState>,
 }
 
 impl AppState {
@@ -104,7 +113,7 @@ impl AppState {
             database_url: database_url.to_string(),
             auth_config: AuthConfig {
                 allow_insecure_dev_auth: true,
-                allowed_tailscale_user: None,
+                ..AuthConfig::default()
             },
             vault_keyfile_path: None,
             vault_passphrase: None,
@@ -114,8 +123,8 @@ impl AppState {
         .await
     }
 
-    /// Initializes `SQLite` (WAL mode + migrations), loads/unseals the Hybrid PQ vault keypair,
-    /// and hydrates persisted feature flags.
+    /// Initializes `SQLite` (WAL mode + migrations), loads/unseals the Hybrid PQ vault & identity
+    /// keypairs, and hydrates persisted feature flags.
     pub async fn initialize_with_options(options: ServerInitOptions) -> anyhow::Result<Self> {
         let db = SqlitePoolOptions::new()
             .max_connections(8)
@@ -156,17 +165,25 @@ impl AppState {
             }
         }
 
-        let (vault_keypair, vault_mode) =
+        let (vault_keypair, identity_keypair, vault_mode) =
             match (&options.vault_keyfile_path, &options.vault_passphrase) {
-                (Some(path), Some(passphrase)) if !passphrase.is_empty() => (
-                    HybridKeypair::load_or_create_file(path, passphrase.as_bytes())?,
-                    VaultPersistenceMode::SealedKeyfile,
-                ),
+                (Some(path), Some(passphrase)) if !passphrase.is_empty() => {
+                    let vault = HybridKeypair::load_or_create_file(path, passphrase.as_bytes())?;
+                    let identity_path = path.with_file_name("identity.key.json");
+                    let identity = HybridIdentityKeypair::load_or_create_file(
+                        &identity_path,
+                        passphrase.as_bytes(),
+                    )?;
+                    (vault, identity, VaultPersistenceMode::SealedKeyfile)
+                }
                 _ => (
                     HybridKeypair::generate()?,
+                    HybridIdentityKeypair::generate()?,
                     VaultPersistenceMode::EphemeralMemory,
                 ),
             };
+
+        let pqt = Arc::new(pqt::PqtState::new(Arc::new(identity_keypair))?);
 
         let blob_root = options
             .blob_root
@@ -186,12 +203,13 @@ impl AppState {
             compute_semaphore: Arc::new(Semaphore::new(1)),
             blob_root,
             preview_cache_quota_bytes,
+            pqt,
         })
     }
 }
 
-/// Builds the full Axum API router with Tailscale/device authentication middleware.
-pub fn build_router(state: AppState) -> Router {
+/// Builds the inner API router (used both directly and for inner dispatch inside `/api/v1/pqt/*`).
+pub(crate) fn build_inner_api_router(state: AppState) -> Router {
     Router::new()
         .route("/api/v1/health", get(health_handler))
         .route(
@@ -248,8 +266,15 @@ pub fn build_router(state: AppState) -> Router {
             state.clone(),
             auth_middleware,
         ))
-        .layer(TraceLayer::new_for_http())
         .with_state(state)
+}
+
+/// Builds the full Axum API router including the Hybrid PQ Transport (`/api/v1/pqt/*`) gateway.
+pub fn build_router(state: AppState) -> Router {
+    let pqt_routes = pqt::router().with_state(state.clone());
+    build_inner_api_router(state)
+        .merge(pqt_routes)
+        .layer(TraceLayer::new_for_http())
 }
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -1021,6 +1046,7 @@ fn seal_sync_payload(
     Ok((Some(env_json), None))
 }
 
+#[allow(clippy::struct_excessive_bools)]
 #[derive(Debug, Serialize, Deserialize)]
 struct SecurityStatusResponse {
     server_side_encryption: CipherSuite,
@@ -1032,6 +1058,10 @@ struct SecurityStatusResponse {
     soft_delete_and_versioning: bool,
     daily_vuln_monitor_enabled: bool,
     public_key_fingerprint_blake3: String,
+    pq_transport_required: bool,
+    pq_transport_suite: &'static str,
+    active_pq_sessions: usize,
+    server_identity_fingerprint_blake3: String,
     latest_vuln_scan: Option<ScanReport>,
     provider_security_findings: Vec<EndpointSecurityFinding>,
     host_binaries: Vec<HostBinaryInfo>,
@@ -1087,6 +1117,7 @@ async fn security_status_handler(
         .await
         .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
     let host_binaries = inventory_host_binaries();
+    let active_pq_sessions = state.pqt.active_session_count().await;
 
     Ok(Json(SecurityStatusResponse {
         server_side_encryption: CipherSuite::HybridMlKem1024X25519XChaCha20Poly1305,
@@ -1094,10 +1125,14 @@ async fn security_status_handler(
         vault_mode: state.vault_mode,
         strict_device_auth: !state.auth_config.allow_insecure_dev_auth,
         active_devices,
-        transport_recommendation: "Tailscale WireGuard mesh + per-device authenticated sessions",
+        transport_recommendation: "Tailscale WireGuard mesh + MiLife PQT v1 (ML-KEM-1024 + X25519 + ML-DSA-65 + Ed25519)",
         soft_delete_and_versioning: true,
         daily_vuln_monitor_enabled: flags.is_enabled(ModuleId::VulnMonitor),
         public_key_fingerprint_blake3: fingerprint,
+        pq_transport_required: state.auth_config.require_pq_transport,
+        pq_transport_suite: "ML-KEM-1024 + X25519 + ML-DSA-65 + Ed25519 + XChaCha20-Poly1305",
+        active_pq_sessions,
+        server_identity_fingerprint_blake3: state.pqt.identity_fingerprint_blake3(),
         latest_vuln_scan,
         provider_security_findings,
         host_binaries,
@@ -1374,6 +1409,7 @@ mod tests {
             auth_config: AuthConfig {
                 allow_insecure_dev_auth: false,
                 allowed_tailscale_user: Some("owner@tailnet.example".into()),
+                ..AuthConfig::default()
             },
             vault_keyfile_path: None,
             vault_passphrase: None,

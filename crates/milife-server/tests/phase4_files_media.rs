@@ -53,6 +53,7 @@ async fn chunked_upload_range_streaming_dedup_and_tamper_detection() {
         auth_config: AuthConfig {
             allow_insecure_dev_auth: true,
             allowed_tailscale_user: None,
+            ..AuthConfig::default()
         },
         vault_keyfile_path: None,
         vault_passphrase: None,
@@ -161,6 +162,7 @@ async fn preview_cache_enforces_lru_quota_and_respects_feature_flags() {
         auth_config: AuthConfig {
             allow_insecure_dev_auth: true,
             allowed_tailscale_user: None,
+            ..AuthConfig::default()
         },
         vault_keyfile_path: None,
         vault_passphrase: None,

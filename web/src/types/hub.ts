@@ -107,6 +107,10 @@ export interface SecurityStatus {
   soft_delete_and_versioning: boolean;
   daily_vuln_monitor_enabled: boolean;
   public_key_fingerprint_blake3: string;
+  pq_transport_required: boolean;
+  pq_transport_suite: string;
+  active_pq_sessions: number;
+  server_identity_fingerprint_blake3: string;
   latest_vuln_scan: ScanReport | null;
   provider_security_findings: EndpointSecurityFinding[];
   host_binaries: HostBinaryInfo[];
